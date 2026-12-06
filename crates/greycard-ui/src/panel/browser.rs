@@ -2114,6 +2114,29 @@ pub(crate) fn open_folder_on(
     open_folder_listing(state, app, worker, dir, left, false);
 }
 
+/// The switch under Open folder flipped to `on`: the folder open from
+/// the disk listed again, with its subfolders or without, the frame on
+/// screen kept when the new list has it. Nothing for any other view,
+/// or a folder already listed as the switch now says.
+pub(crate) fn subfolders_switched(state: &Rc<Shared>, app: &App, worker: &Rc<Worker>, on: bool) {
+    let (dir, left) = {
+        let st = state.borrow();
+        let Some((dir, listed)) = crate::roots::folder_from_disk(&st) else {
+            return;
+        };
+        if listed == on {
+            return;
+        }
+        (dir, st.current.and_then(|c| st.path_at(c)).cloned())
+    };
+    tracing::info!(
+        "{} listed again, subfolders {}",
+        dir.display(),
+        if on { "with it" } else { "left out" }
+    );
+    open_folder_listing(state, app, worker, &dir, left, on);
+}
+
 fn open_folder_listing(
     state: &Rc<Shared>,
     app: &App,
@@ -4024,6 +4047,19 @@ pub(crate) fn install(app: &App, state: &Rc<Shared>, worker: &Rc<Worker>) {
             if st.culling.lightbox.is_some() {
                 crate::lightbox::refresh(&mut st, &app);
             }
+        });
+    }
+    // Include subfolders flipped: the folder open from the disk is
+    // listed again as it now says, rather than waiting to be chosen
+    // again.
+    {
+        let (state, worker, app_weak) = (state.clone(), worker.clone(), app.as_weak());
+        app.on_open_folder_subfolders_changed(move || {
+            let Some(app) = app_weak.upgrade() else {
+                return;
+            };
+            let on = app.get_open_folder_subfolders();
+            subfolders_switched(&state, &app, &worker, on);
         });
     }
     // The desktop's folder chooser, for the Open folder button and

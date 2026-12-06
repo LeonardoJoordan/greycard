@@ -1260,6 +1260,17 @@ impl Shared {
     }
 }
 
+/// The stars a camera put in a JPEG's own XMP, rated on the back of
+/// the body: none when the file is not a JPEG, carries no packet, or
+/// its packet says nothing of a rating. A reject's -1 is no stars.
+/// Never written back, and not part of the frame's meta: what the
+/// frame was rated here, once rated, is the truth.
+pub fn embedded_rating(frame: &Path) -> Option<u8> {
+    let xml = greycard_core::exif::jpeg_xmp(frame).ok()??;
+    let packet = read(&xml).ok()?;
+    packet.has(Prop::Rating).then_some(packet.meta.rating)
+}
+
 /// What [`Beside`] says is beside `frame`.
 pub fn beside(frame: &Path) -> Beside {
     let (short, shared) = match short_of(frame, false) {
@@ -3352,5 +3363,51 @@ mod tests {
             .unwrap()
             .set_modified(stamp(secs))
             .unwrap();
+    }
+
+    /// A Nikon's packet as the Z 6II writes it in the JPEG, the star
+    /// set on the body: one star read; at zero, zero; a JPEG with no
+    /// packet and a file that is not one, none.
+    #[test]
+    fn a_cameras_rating_is_read_from_the_jpeg_itself() {
+        let dir = std::env::temp_dir().join(format!("greycard-xmp-camera-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let nikon = |stars: u8| {
+            format!(
+                "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\
+                <x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF \
+                xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+                <rdf:Description rdf:about=\"\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">\
+                <xmp:CreatorTool>NIKON Z 6_2 Ver.01.70   </xmp:CreatorTool>\
+                <xmp:CreateDate>2026-12-05T19:36:35.45</xmp:CreateDate>\
+                <xmp:Rating>{stars}</xmp:Rating> </rdf:Description></rdf:RDF></x:xmpmeta>\
+                <?xpacket end=\"w\"?>"
+            )
+        };
+        // A JPEG's head and an empty scan: the reader goes no further.
+        let jpeg = [
+            &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10][..],
+            b"JFIF\0\x01\x02\0\0\x01\0\x01\0\0",
+            &[0xFF, 0xDA, 0x00, 0x02, 0xFF, 0xD9],
+        ]
+        .concat();
+        let at = |name: &str, bytes: Vec<u8>| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let one = at(
+            "one.jpg",
+            greycard_core::exif::with_packet(jpeg.clone(), |_| nikon(1)),
+        );
+        let none = at(
+            "zero.jpg",
+            greycard_core::exif::with_packet(jpeg.clone(), |_| nikon(0)),
+        );
+        assert_eq!(embedded_rating(&one), Some(1));
+        assert_eq!(embedded_rating(&none), Some(0));
+        assert_eq!(embedded_rating(&at("plain.jpg", jpeg)), None);
+        assert_eq!(embedded_rating(&at("note.jpg", b"no".to_vec())), None);
+        greycard_core::testing::remove_dir_retry(&dir);
     }
 }

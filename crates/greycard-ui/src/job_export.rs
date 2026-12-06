@@ -464,17 +464,23 @@ fn start(
     let metadata: std::collections::HashMap<_, _> = st
         .files_of(chosen)
         .into_iter()
-        .map(|file| (&st.files[file], &st.sidecars[file].meta))
+        .map(|file| (&st.files[file], &st.sidecars[file]))
         .collect();
     let mut rated_sources = Vec::new();
+    // Rated here at any time, at no stars too: the camera's stars in
+    // the JPEG speak only for the others (the engine reads them).
+    let mut rated_here = Vec::new();
     let frames: Vec<_> = frames
         .into_iter()
         .map(|(source, edit, turn, seed_blend, version)| {
-            let meta = metadata.get(&source);
-            let time_shift = meta.map_or(0, |meta| meta.time_shift);
+            let sidecar = metadata.get(&source);
+            let time_shift = sidecar.map_or(0, |s| s.meta.time_shift);
             let source = std::path::absolute(source)?;
-            if meta.is_some_and(|meta| meta.rating >= 1) {
+            if sidecar.is_some_and(|s| s.meta.rating >= 1) {
                 rated_sources.push(source.clone());
+            }
+            if sidecar.is_some_and(|s| s.meta.rating >= 1 || !s.meta_at.rating.is_unset()) {
+                rated_here.push(source.clone());
             }
             Ok(queue::Frame {
                 time_shift,
@@ -492,6 +498,7 @@ fn start(
     let job = Job {
         frames,
         rated_sources,
+        rated_here,
         output,
         options,
         resume: browser.active_file(),

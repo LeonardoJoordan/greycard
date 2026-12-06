@@ -102,6 +102,11 @@ pub struct Job {
     pub frames: Vec<queue::Frame>,
     #[serde(default)]
     pub rated_sources: Vec<PathBuf>,
+    /// The frames rated here at some point, at any number of stars,
+    /// none included: for every other frame the camera's rating in the
+    /// JPEG stands (`export_selection`). Empty in a job from before it.
+    #[serde(default)]
+    pub rated_here: Vec<PathBuf>,
     pub output: Destination,
     #[serde(flatten)]
     pub options: Options,
@@ -206,6 +211,7 @@ pub fn run(dir: &Path, lent: impl FnOnce() -> headless::Lent) -> Result<u8> {
             "prefix_capture_time": job.options.prefix_capture_time,
             "review_focus": job.options.review_focus,
             "rated_sources": job.rated_sources.len(),
+            "rated_here": job.rated_here.len(),
         })
     });
     let mut receipt = Receipt {
@@ -299,6 +305,7 @@ fn run_job(
     let selection = crate::export_selection::Selection::new(
         folder.clone(),
         job.rated_sources,
+        job.rated_here,
         job.options.group_games,
         job.options.review_focus,
     )

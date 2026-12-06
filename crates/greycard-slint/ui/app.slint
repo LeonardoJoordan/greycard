@@ -3036,6 +3036,9 @@ export component App inherits Window {
     /// Ask the desktop for a folder, and open it in place of the
     /// current file list.
     in-out property <bool> open-folder-subfolders;
+    /// The switch under Open folder flipped: the folder open from the
+    /// disk listed again, with or without its subfolders.
+    callback open-folder-subfolders-changed();
     callback open-folder();
     /// Open the bug report form in the browser, filled in, and the
     /// log's folder beside it.
@@ -6154,6 +6157,7 @@ export component App inherits Window {
                     Toggle {
                         label: @tr("Include subfolders");
                         checked <=> root.open-folder-subfolders;
+                        toggled => { root.open-folder-subfolders-changed(); }
                     }
                     if root.open-folder-name != "" || root.open-folder-note != ""
                         || root.recent-folders.length > 0: folder-name := FolderName {

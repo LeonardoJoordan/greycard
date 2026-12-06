@@ -1,6 +1,6 @@
 //! Subject sharpness from the existing export mask, and the job's two extra destinations.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -18,6 +18,11 @@ pub(crate) struct Selection {
     copy_highlights: bool,
     root: PathBuf,
     rated: HashSet<PathBuf>,
+    /// Frames rated here at some point, whatever their stars now: the
+    /// camera's rating no longer speaks for them.
+    rated_here: HashSet<PathBuf>,
+    /// Whether the camera rated each frame asked about, read once.
+    camera: Mutex<HashMap<PathBuf, bool>>,
     recent: Mutex<VecDeque<(PathBuf, Reading)>>,
     highlights: AtomicUsize,
     reviews: AtomicUsize,
@@ -25,17 +30,24 @@ pub(crate) struct Selection {
 }
 
 impl Selection {
+    /// `rated`, the frames with stars here; `rated_here`, those rated
+    /// here at all. Any other frame is rated as its camera rated it, in
+    /// the JPEG's own XMP, since a camera's stars are only ever read
+    /// for a frame this export copies.
     pub(crate) fn new(
         root: PathBuf,
         rated: Vec<PathBuf>,
+        rated_here: Vec<PathBuf>,
         copy_highlights: bool,
         focus: bool,
     ) -> Option<Self> {
-        (focus || (copy_highlights && !rated.is_empty())).then(|| Self {
+        (focus || copy_highlights).then(|| Self {
             focus,
             copy_highlights,
             root,
             rated: rated.into_iter().collect(),
+            rated_here: rated_here.into_iter().collect(),
+            camera: Mutex::default(),
             recent: Mutex::default(),
             highlights: AtomicUsize::new(0),
             reviews: AtomicUsize::new(0),
@@ -58,7 +70,27 @@ impl Selection {
         if recent.len() > 8 {
             recent.pop_front();
         }
-        markedly_softer && !self.rated.contains(source)
+        markedly_softer && !self.is_rated(source)
+    }
+
+    /// Whether `source` has stars: its own here, or, never rated here,
+    /// the camera's.
+    fn is_rated(&self, source: &Path) -> bool {
+        if self.rated.contains(source) {
+            return true;
+        }
+        if self.rated_here.contains(source) {
+            return false;
+        }
+        if let Some(&rated) = self.camera.lock().expect("camera ratings").get(source) {
+            return rated;
+        }
+        let rated = greycard_edit_io::xmp::embedded_rating(source).is_some_and(|stars| stars >= 1);
+        self.camera
+            .lock()
+            .expect("camera ratings")
+            .insert(source.to_path_buf(), rated);
+        rated
     }
 
     pub(crate) fn reserve_review(&self, path: &Path) -> anyhow::Result<PathBuf> {
@@ -70,7 +102,7 @@ impl Selection {
     }
 
     pub(crate) fn copy_highlight(&self, source: &Path, written: &Path) {
-        if !self.copy_highlights || !self.rated.contains(source) {
+        if !self.copy_highlights || !self.is_rated(source) {
             return;
         }
         let result = (|| -> anyhow::Result<()> {
@@ -310,7 +342,8 @@ mod tests {
         let soft = measure(&soft, &raster, false, 41).unwrap();
 
         let rated = PathBuf::from("/photos/A01_0004.jpg");
-        let selection = Selection::new("/job".into(), vec![rated.clone()], false, true).unwrap();
+        let selection =
+            Selection::new("/job".into(), vec![rated.clone()], Vec::new(), false, true).unwrap();
         assert!(!selection.review(Path::new("/photos/A01_0001.jpg"), sharp));
         assert!(!selection.review(Path::new("/photos/B01_0002.jpg"), soft));
         assert!(selection.review(Path::new("/photos/A01_0003.jpg"), soft));
@@ -327,10 +360,12 @@ mod tests {
         let source = root.join("source.jpg");
         let written = root.join("output.jpg");
         fs::write(&written, b"encoded bytes").unwrap();
-        let ungrouped = Selection::new(root.clone(), vec![source.clone()], false, true).unwrap();
+        let ungrouped =
+            Selection::new(root.clone(), vec![source.clone()], Vec::new(), false, true).unwrap();
         ungrouped.copy_highlight(&source, &written);
         assert!(!root.join(HIGHLIGHTS).exists());
-        let selection = Selection::new(root.clone(), vec![source.clone()], true, false).unwrap();
+        let selection =
+            Selection::new(root.clone(), vec![source.clone()], Vec::new(), true, false).unwrap();
         selection.copy_highlight(Path::new("unrated.jpg"), &written);
         assert!(!root.join(HIGHLIGHTS).exists());
         selection.copy_highlight(&source, &written);
@@ -344,6 +379,57 @@ mod tests {
             b"new export"
         );
         assert_eq!(selection.summary(), (2, 0, Vec::new()));
+        crate::testing::remove_dir_retry(&root);
+    }
+
+    /// A frame the camera rated, never rated here, is copied with the
+    /// highlights; once rated here, even at no stars, it is not, since
+    /// the stars here are the truth from then on.
+    #[test]
+    fn a_cameras_stars_count_until_the_frame_is_rated_here() {
+        let root = crate::testing::scratch_dir("export-camera-stars");
+        let jpeg = |stars: u8| {
+            let head = [
+                &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10][..],
+                b"JFIF\0\x01\x02\0\0\x01\0\x01\0\0",
+                &[0xFF, 0xDA, 0x00, 0x02, 0xFF, 0xD9],
+            ]
+            .concat();
+            greycard_core::exif::with_packet(head, |_| {
+                format!(
+                    "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF \
+                     xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+                     <rdf:Description rdf:about=\"\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">\
+                     <xmp:Rating>{stars}</xmp:Rating></rdf:Description></rdf:RDF></x:xmpmeta>"
+                )
+            })
+        };
+        let starred = root.join("A01_0001.JPG");
+        let plain = root.join("A01_0002.JPG");
+        let unrated_here = root.join("A01_0003.JPG");
+        fs::write(&starred, jpeg(1)).unwrap();
+        fs::write(&plain, jpeg(0)).unwrap();
+        fs::write(&unrated_here, jpeg(2)).unwrap();
+        let written = root.join("output.jpg");
+        fs::write(&written, b"encoded bytes").unwrap();
+
+        let selection = Selection::new(
+            root.clone(),
+            Vec::new(),
+            vec![unrated_here.clone()],
+            true,
+            false,
+        )
+        .unwrap();
+        selection.copy_highlight(&plain, &written);
+        selection.copy_highlight(&unrated_here, &written);
+        assert!(!root.join(HIGHLIGHTS).exists());
+        selection.copy_highlight(&starred, &written);
+        assert_eq!(
+            fs::read(root.join(HIGHLIGHTS).join("output.jpg")).unwrap(),
+            b"encoded bytes"
+        );
+        assert_eq!(selection.summary(), (1, 0, Vec::new()));
         crate::testing::remove_dir_retry(&root);
     }
 }

@@ -741,6 +741,19 @@ pub(crate) fn install(app: &App, state: &Rc<Shared>, worker: &Rc<Worker>) {
     }
 }
 
+/// The folder open from the disk (Open folder, a folder of Recently
+/// opened), and whether its subfolders are listed with it. None for
+/// any other view, or a list of files from several folders.
+pub(crate) fn folder_from_disk(st: &crate::State) -> Option<(PathBuf, bool)> {
+    if st.views.view != View::Folder {
+        return None;
+    }
+    match &st.views.library.recursive_folder {
+        Some(dir) => Some((dir.clone(), true)),
+        None => st.views.recent.open.clone().map(|dir| (dir, false)),
+    }
+}
+
 /// A test's turn at the reads of views and folders sent off the
 /// window's thread: each run and landed, as the thread and the event
 /// loop would; how many there were.

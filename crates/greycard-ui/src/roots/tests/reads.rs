@@ -34,6 +34,55 @@ fn a_recursive_folder_open_keeps_its_scope_when_refreshed() {
     crate::testing::remove_dir_retry(&dir);
 }
 
+/// Include subfolders flipped over a folder already open lists it
+/// again as the switch says, with no second choice of the folder:
+/// on, the subfolder's frames come in and the frame on screen stays;
+/// off, they go.
+#[test]
+fn the_subfolders_switch_lists_the_open_folder_again() {
+    let dir = scratch("subfolders-switch");
+    let nested = dir.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let own = frames(&dir, &["a.tif", "b.tif"]);
+    let below = frames(&nested, &["c.tif"]);
+    let app = window(0);
+    let (state, worker) = state_for(&app, Vec::new());
+    open_listing(
+        &state,
+        &app,
+        &worker,
+        Listing::Folder(dir.clone()),
+        Select::Row(1),
+    );
+    assert_eq!(land_all(&state, &app, &worker), 1);
+    assert_eq!(state.borrow().files, own);
+    // The second frame on screen. A test's window has no device, so a
+    // list lands with the frame it opens kept for the setup
+    // (`select_at_start`) rather than opened.
+    state.borrow_mut().current = Some(1);
+
+    crate::panel::browser::subfolders_switched(&state, &app, &worker, true);
+    assert_eq!(land_all(&state, &app, &worker), 1);
+    {
+        let st = state.borrow();
+        assert_eq!(st.files, [own[0].clone(), own[1].clone(), below[0].clone()]);
+        assert_eq!(
+            st.launch.select_at_start,
+            Some(1),
+            "the frame on screen kept"
+        );
+    }
+
+    // On again: listed so already, nothing is read.
+    crate::panel::browser::subfolders_switched(&state, &app, &worker, true);
+    assert_eq!(land_all(&state, &app, &worker), 0);
+
+    crate::panel::browser::subfolders_switched(&state, &app, &worker, false);
+    assert_eq!(land_all(&state, &app, &worker), 1);
+    assert_eq!(state.borrow().files, own);
+    crate::testing::remove_dir_retry(&dir);
+}
+
 /// The review's round trip: a folder under a root locked, and the
 /// watcher's pass over that folder fails outright (an error, and a
 /// report that says nothing); then unlocked, and the pass over it

@@ -224,6 +224,58 @@ pub const NAMESPACE: &str = "https://greycard.org/ns/1.0/";
 const JPEG_PACKET_LIMIT: usize = 65_533 - XMP_HEADER.len();
 const XMP_HEADER: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 
+/// The XMP packet a JPEG carries in its own APP1 segment, as a camera
+/// writes one (a Nikon's rating set on the back of the body): the
+/// segments before the scan walked, the rest of the file never read.
+/// None for a file that is not a JPEG or has no packet; an extended
+/// packet's further segments (`xmpNote:HasExtendedXMP`) are not
+/// joined, since what a camera rates goes in the first.
+pub fn jpeg_xmp(path: &std::path::Path) -> std::io::Result<Option<String>> {
+    use std::io::Read;
+    let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut soi = [0u8; 2];
+    if file.read_exact(&mut soi).is_err() || soi != [0xFF, 0xD8] {
+        return Ok(None);
+    }
+    loop {
+        let mut byte = [0u8; 1];
+        // A marker is 0xFF and its code; any number of 0xFF may pad it.
+        file.read_exact(&mut byte)?;
+        if byte[0] != 0xFF {
+            return Ok(None);
+        }
+        let code = loop {
+            file.read_exact(&mut byte)?;
+            if byte[0] != 0xFF {
+                break byte[0];
+            }
+        };
+        match code {
+            // The scan, or the end: nothing of the head follows.
+            0xDA | 0xD9 => return Ok(None),
+            // Markers with no length.
+            0x01 | 0xD0..=0xD7 => continue,
+            _ => {}
+        }
+        let mut len = [0u8; 2];
+        file.read_exact(&mut len)?;
+        let len = u16::from_be_bytes(len) as usize;
+        if len < 2 {
+            return Ok(None);
+        }
+        let body = len - 2;
+        if code == 0xE1 && body > XMP_HEADER.len() {
+            let mut data = vec![0u8; body];
+            file.read_exact(&mut data)?;
+            if let Some(packet) = data.strip_prefix(XMP_HEADER) {
+                return Ok(Some(String::from_utf8_lossy(packet).into_owned()));
+            }
+        } else {
+            file.seek_relative(body as i64)?;
+        }
+    }
+}
+
 /// The XMP packet: the creator tool and the time, then the export's
 /// own properties. With `limit`, the edit is left out when the packet
 /// would not fit (a JPEG's segment), and the packet says so.
@@ -1480,5 +1532,48 @@ mod tests {
             Value::Byte(b) => assert_eq!(b, &rights_xmp(&r).unwrap().into_bytes()),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A JPEG's own packet is read past the segments before it, as a
+    /// camera lays them (JFIF, then EXIF), and a file with none, or
+    /// one that is not a JPEG, has none.
+    #[test]
+    fn a_jpegs_own_packet_is_read_from_its_head() {
+        let dir = std::env::temp_dir().join(format!("greycard-jpeg-xmp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let segment = |code: u8, body: &[u8]| {
+            let mut s = vec![0xFF, code];
+            s.extend(((body.len() + 2) as u16).to_be_bytes());
+            s.extend(body);
+            s
+        };
+        let mut head = vec![0xFF, 0xD8];
+        head.extend(segment(0xE0, b"JFIF\0\x01\x02\0\0\x01\0\x01\0\0"));
+        head.extend(segment(0xE1, b"Exif\0\0not really a tiff"));
+        let mut tail = segment(0xDA, b"\x01\x01\0\0\x3f\0");
+        tail.extend([0x12, 0x34, 0xFF, 0x00, 0x56, 0xFF, 0xD9]);
+        let plain = [head.clone(), tail.clone()].concat();
+        let packet = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><xmp:Rating>3</xmp:Rating></x:xmpmeta>";
+        let rated = with_packet(plain.clone(), |_| packet.to_string());
+
+        let at = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        assert_eq!(
+            jpeg_xmp(&at("rated.jpg", &rated)).unwrap().as_deref(),
+            Some(packet)
+        );
+        assert_eq!(jpeg_xmp(&at("plain.jpg", &plain)).unwrap(), None);
+        assert_eq!(jpeg_xmp(&at("text.jpg", b"not a picture")).unwrap(), None);
+        // A packet's header only after the scan is not the head's.
+        let late = [
+            plain.clone(),
+            segment(0xE1, &[XMP_HEADER, b"<x/>"].concat()),
+        ]
+        .concat();
+        assert_eq!(jpeg_xmp(&at("late.jpg", &late)).unwrap(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
