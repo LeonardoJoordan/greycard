@@ -23,6 +23,7 @@ mod decode;
 mod develop;
 mod engine;
 mod export;
+mod export_pipeline;
 mod handle;
 #[cfg(test)]
 mod highlight_rounds;

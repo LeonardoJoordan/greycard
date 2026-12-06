@@ -1,0 +1,63 @@
+import { Theme } from "../theme.slint";
+import { PanelButton } from "../controls.slint";
+
+export component PhotoWorkSheet inherits Rectangle {
+    in property <string> message;
+    in property <bool> can-resume;
+    callback answered(int);
+
+    background: #000000a0;
+    TouchArea {}
+    Rectangle {
+        width: min(460px, root.width - 24px);
+        height: body.preferred-height;
+        background: Theme.surface;
+        border-color: Theme.border;
+        border-width: 1px;
+        border-radius: Theme.radius-lg;
+        TouchArea {}
+        FocusScope {
+            focus-on-tab-navigation: false;
+            init => { self.focus(); }
+            key-pressed(event) => {
+                if (event.text == Key.Escape) {
+                    root.answered(0);
+                    return accept;
+                }
+                return reject;
+            }
+            body := VerticalLayout {
+                padding: Theme.space-5;
+                spacing: Theme.space-3;
+                Text {
+                    text: @tr("Photo work");
+                    color: Theme.text;
+                    font-size: Theme.font-lg;
+                    font-weight: Theme.weight-medium;
+                }
+                Text {
+                    text: root.message;
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-sm;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: Theme.space-2;
+                    PanelButton {
+                        text: @tr("Cancel");
+                        clicked => { root.answered(0); }
+                    }
+                    PanelButton {
+                        text: @tr("Start new work");
+                        clicked => { root.answered(2); }
+                    }
+                    if root.can-resume: PanelButton {
+                        text: @tr("Resume work");
+                        primary: true;
+                        clicked => { root.answered(1); }
+                    }
+                }
+            }
+        }
+    }
+}

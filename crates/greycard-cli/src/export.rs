@@ -138,7 +138,7 @@ pub(crate) fn export(args: ExportArgs) -> Result<u8> {
 /// `--cpu`, else one of our own where the machine has a GPU, a
 /// software adapter taken only when asked for by hand, as the editor
 /// takes one.
-fn lent(cpu: bool) -> greycard_engine::headless::Lent {
+pub(crate) fn lent(cpu: bool) -> greycard_engine::headless::Lent {
     if cpu {
         return Err("--cpu".into());
     }

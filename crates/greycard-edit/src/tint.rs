@@ -139,9 +139,13 @@ impl Tint {
 
     /// The tint as a vector, `amount` in the hue's direction: how a
     /// look's tint and each mask's add (`finish.rs`), and what the
-    /// shader is handed. Zero while the switch is off.
+    /// shader is handed. Zero while the switch is off, and at no
+    /// amount, without the sine and cosine: the finish asks this of the
+    /// picture's tint and of every mask's at each pixel, and a zero
+    /// vector of either sign adds nothing to a sum and reads back as
+    /// [`Self::OFF`] in [`Self::from_vector`].
     pub fn vector(&self) -> [f32; 2] {
-        if !self.enabled {
+        if !self.enabled || self.amount <= 0.0 {
             return [0.0, 0.0];
         }
         let (s, c) = self.hue.to_radians().sin_cos();
@@ -485,5 +489,22 @@ mod tests {
         assert!(Tint::from_vector([v[0] + w[0], v[1] + w[1]]).amount < 1e-6);
         // A vector longer than one is an amount of one: the cap.
         assert_eq!(Tint::from_vector([2.0, 0.0]).amount, 1.0);
+    }
+
+    /// At no amount the vector is zero at any hue, and adds nothing to
+    /// a sum it joins, as the finish sums the picture's and the masks'.
+    #[test]
+    fn no_amount_is_the_zero_vector_at_any_hue() {
+        let a = Tint::new(47.0, 0.3);
+        for hue in [0.0, 90.0, 180.0, 213.0, 359.0] {
+            let none = Tint::new(hue, 0.0);
+            assert_eq!(none.vector(), [0.0, 0.0]);
+            assert_eq!(Tint::from_vector(none.vector()), Tint::OFF);
+            let (v, w) = (a.vector(), none.vector());
+            assert_eq!(
+                Tint::from_vector([v[0] + w[0], v[1] + w[1]]),
+                Tint::from_vector(v)
+            );
+        }
     }
 }

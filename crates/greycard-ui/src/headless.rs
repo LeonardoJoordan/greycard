@@ -65,7 +65,7 @@ pub(crate) fn request(cli: &Cli, target: &Path) -> Request {
 /// `--cpu-ops`, the editor's own switch for its ops, else one of our
 /// own where the machine has a GPU, a software adapter taken only when
 /// asked for by hand, as the window takes one.
-fn lent(cpu_ops: bool) -> greycard_engine::headless::Lent {
+pub(crate) fn lent(cpu_ops: bool) -> greycard_engine::headless::Lent {
     if cpu_ops {
         return Err("--cpu-ops".into());
     }

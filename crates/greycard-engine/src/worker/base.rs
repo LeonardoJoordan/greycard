@@ -95,10 +95,7 @@ impl FrameKept {
             edit: Edit::default(),
             turn: 0,
             stamp: 0,
-            print: crate::ai::Print {
-                hash: 0,
-                size: crate::mask_base::Size::Full,
-            },
+            print: crate::ai::Print::EMPTY,
             from_shelf: false,
             image: Arc::new(WorkingImage::new(0, 0)),
             meta: Meta::empty(),
@@ -325,6 +322,62 @@ impl<'a> WorkerModels<'a> {
             patient: false,
             short: None,
         }
+    }
+
+    pub(super) fn preset_subject_mask(
+        &self,
+        finish: &crate::finish::FinishInput,
+    ) -> (Option<(Arc<Raster>, bool)>, bool) {
+        use greycard_edit::mask::Shape;
+
+        let mut asked = false;
+        for adjustment in self.edit.adjustments.iter().filter(|a| a.enabled) {
+            for (i, component) in adjustment.mask.live() {
+                let inverted = match component.shape {
+                    Shape::Subject {} => false,
+                    Shape::Background {} => true,
+                    _ => continue,
+                };
+                asked = true;
+                if let Some(mask) = finish.rasters.get(&(adjustment.id, i)) {
+                    return (Some((mask.clone(), inverted)), true);
+                }
+            }
+        }
+        (None, asked)
+    }
+
+    pub(super) fn exposure_mask(
+        &mut self,
+        image: &WorkingImage,
+        finish: &crate::finish::FinishInput,
+    ) -> Option<(Arc<Raster>, bool)> {
+        let (mask, asked) = self.preset_subject_mask(finish);
+        if asked {
+            return mask;
+        }
+        let print = self
+            .ai
+            .base_print(&self.edit, self.turn, crate::mask_base::Size::Full);
+        self.ai
+            .raster(
+                crate::ai::Base {
+                    stamp: EXPORT_STAMP,
+                    print,
+                },
+                image,
+                &self.edit,
+                finish.kind,
+                self.turn,
+                (0, usize::MAX),
+                &greycard_edit::mask::Shape::Subject {},
+                None,
+            )
+            .map(|made| (made.raster, false))
+            .inspect_err(|err| {
+                tracing::warn!("automatic exposure: subject mask unavailable: {err}")
+            })
+            .ok()
     }
 }
 

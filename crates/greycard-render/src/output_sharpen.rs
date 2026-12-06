@@ -569,6 +569,12 @@ pub(crate) fn sharpen_plan_rows(
     plan: &Plan,
     amounts: Option<&[f32]>,
 ) -> Vec<[f32; 3]> {
+    let band = first * w..(first + count) * w;
+    // Only the output rows' amounts matter here. An active band still
+    // reads its neighbors' colors even where their sharpen is zero.
+    if amounts.is_some_and(|a| a.iter().all(|&amount| amount == 0.0)) {
+        return held[band].to_vec();
+    }
     if plan.own.is_empty() {
         return sharpen_rows(held, w, rows, first, count, &plan.picture, amounts);
     }
@@ -581,7 +587,6 @@ pub(crate) fn sharpen_plan_rows(
         .collect();
     let thresholds: Vec<f32> = plan.thresholds().collect();
     let n = plan.terms();
-    let band = first * w..(first + count) * w;
     held[band.clone()]
         .par_iter()
         .zip(l[band].par_iter())
@@ -1045,6 +1050,50 @@ mod tests {
         a.look.detail.output_sharpen_radius = radius;
         a.look.detail.output_sharpen_threshold = threshold;
         crate::finish::Local::of(&a, vec![None], None)
+    }
+
+    #[test]
+    fn bands_without_sharpen_match_the_whole_frame_beside_active_bands() {
+        let (w, h, band_rows) = (9, 16, 4);
+        let pixels: Vec<_> = (0..w * h)
+            .map(|i| {
+                let v = ((i * 17) % 31) as f32 / 32.0;
+                [v, v * 0.7, v - 0.2]
+            })
+            .collect();
+        for radius in [None, Some(2.25)] {
+            let picture = on(1.0, 1.0, 0.01).with_off();
+            let locals = [masked(1.0, radius, None)];
+            let plan = Plan::finishing(&picture, &locals).unwrap().holding(true);
+            let terms = plan.terms();
+            let mut amounts = vec![0.0; w * h * terms];
+            for (i, a) in amounts.chunks_exact_mut(terms).enumerate() {
+                if (i / w / band_rows) % 2 == 1 {
+                    a[terms - 1] = 0.75;
+                }
+            }
+            let whole = sharpen_plan_rows(&pixels, w, h, 0, h, &plan, Some(&amounts));
+            assert_ne!(whole, pixels);
+            for first in (0..h).step_by(band_rows) {
+                let end = first + band_rows;
+                let lo = first.saturating_sub(plan.reach());
+                let hi = (end + plan.reach()).min(h);
+                let band = sharpen_plan_rows(
+                    &pixels[lo * w..hi * w],
+                    w,
+                    hi - lo,
+                    first - lo,
+                    band_rows,
+                    &plan,
+                    Some(&amounts[first * w * terms..end * w * terms]),
+                );
+                assert_eq!(
+                    band,
+                    whole[first * w..end * w],
+                    "radius {radius:?}, row {first}"
+                );
+            }
+        }
     }
 
     /// Which term each mask's share goes to: a take, a share with no

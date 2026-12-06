@@ -599,6 +599,8 @@ pub enum Placement {
     Beside,
     /// `.greycard/IMG_0001.CR3.gcd` under the frame's folder.
     Folder,
+    /// The active job in the user’s Pictures folder.
+    Workspace,
 }
 
 impl Placement {
@@ -607,6 +609,7 @@ impl Placement {
         match self {
             Self::Beside => Self::Folder,
             Self::Folder => Self::Beside,
+            Self::Workspace => Self::Workspace,
         }
     }
 
@@ -614,6 +617,9 @@ impl Placement {
     /// none: for a tool without the setting, which writes a sidecar
     /// back where it found it.
     pub fn of(raw: &Path) -> Self {
+        if crate::workspace::enabled() {
+            return Self::Workspace;
+        }
         match Sidecar::find(raw) {
             Some(p) => Self::at(&p),
             None => Self::Beside,
@@ -623,7 +629,11 @@ impl Placement {
     /// The placement of the sidecar at `sidecar`, a path
     /// [`Sidecar::find`] gave.
     pub fn at(sidecar: &Path) -> Self {
-        if under_folder(sidecar) {
+        if crate::workspace::directory().as_deref() == sidecar.parent()
+            && crate::workspace::enabled()
+        {
+            Self::Workspace
+        } else if under_folder(sidecar) {
             Self::Folder
         } else {
             Self::Beside
@@ -684,6 +694,7 @@ impl Sidecar {
         match placement {
             Placement::Beside => raw.with_file_name(name),
             Placement::Folder => raw.with_file_name(SIDECAR_FOLDER).join(name),
+            Placement::Workspace => crate::workspace::sidecar_path(raw).unwrap_or_default(),
         }
     }
 
@@ -704,6 +715,15 @@ impl Sidecar {
     /// file, so the common one-copy case costs nothing beyond the
     /// metadata call it already made.
     pub fn find(raw: &Path) -> Option<PathBuf> {
+        if crate::workspace::enabled() {
+            return crate::workspace::sidecar_path(raw)
+                .ok()
+                .filter(|p| p.is_file());
+        }
+        Self::find_beside(raw)
+    }
+
+    pub fn find_beside(raw: &Path) -> Option<PathBuf> {
         let modified = |p: &Path| p.metadata().and_then(|m| m.modified()).ok();
         let (beside, under) = (
             Self::path_in(raw, Placement::Beside),
@@ -1405,7 +1425,11 @@ impl Sidecar {
     /// commits any; [`Self::drop_other`] follows each commit.
     pub fn stage_in(&self, raw: &Path, placement: Placement) -> Result<Staged> {
         self.writable()?;
-        let path = Self::path_in(raw, placement);
+        let path = if placement == Placement::Workspace {
+            crate::workspace::sidecar_path(raw)?
+        } else {
+            Self::path_in(raw, placement)
+        };
         if placement == Placement::Folder
             && let Some(folder) = path.parent()
         {
@@ -1425,6 +1449,9 @@ impl Sidecar {
     /// decided ([`must_keep`]): a newer build's, or one that will not
     /// read, is somebody's data (§724).
     pub fn drop_other(raw: &Path, placement: Placement) {
+        if placement == Placement::Workspace {
+            return;
+        }
         let other = Self::path_in(raw, placement.other());
         if !other.exists() || Self::set_aside_if_broken(&other) {
             return;
@@ -1500,7 +1527,7 @@ impl Sidecar {
     /// Whether `raw` has a sidecar in the place `placement` does not
     /// name: one a [`Sidecar::settle`] would move or remove.
     pub fn misplaced(raw: &Path, placement: Placement) -> bool {
-        Self::path_in(raw, placement.other()).exists()
+        placement != Placement::Workspace && Self::path_in(raw, placement.other()).exists()
     }
 
     /// Put `raw`'s sidecar where `placement` says, without reading or
@@ -1512,6 +1539,9 @@ impl Sidecar {
     /// removed when it is not, since a save would have superseded it
     /// the same way. The hidden folder is made, and hidden, first.
     pub fn settle(raw: &Path, placement: Placement) -> std::io::Result<Settled> {
+        if placement == Placement::Workspace {
+            return Ok(Settled::InPlace);
+        }
         let (here, other) = (
             Self::path_in(raw, placement),
             Self::path_in(raw, placement.other()),
@@ -1535,7 +1565,7 @@ impl Sidecar {
             );
             return Ok(Settled::Kept);
         }
-        if Self::find(raw).as_deref() == Some(other.as_path()) {
+        if Self::find_beside(raw).as_deref() == Some(other.as_path()) {
             if placement == Placement::Folder {
                 let shoot = raw.parent().unwrap_or(Path::new(""));
                 Self::folder_under(shoot)?;

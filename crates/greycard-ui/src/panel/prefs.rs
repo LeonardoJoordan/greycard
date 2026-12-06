@@ -22,6 +22,7 @@ pub(crate) fn placement_name(placement: greycard_edit::Placement) -> &'static st
     match placement {
         greycard_edit::Placement::Beside => BESIDE,
         greycard_edit::Placement::Folder => FOLDER,
+        greycard_edit::Placement::Workspace => "Workspace",
     }
 }
 
@@ -80,6 +81,7 @@ pub(crate) fn moved_words(moved: &Moved, placement: greycard_edit::Placement) ->
         greycard_edit::Placement::Beside => tr!("beside their raws"),
         // Fills {place} in 'Moved N sidecars {place}'
         greycard_edit::Placement::Folder => tr!("into the hidden folder"),
+        greycard_edit::Placement::Workspace => tr!("into the current work folder"),
     };
     let mut words = tr!(
         "Moved {n} sidecar {place}." | "Moved {n} sidecars {place}." % n,

@@ -129,6 +129,7 @@ export component SettingsSheet inherits Rectangle {
     in-out property <bool> wheel-resizes;
     callback wheel-resizes-changed();
     /// "Beside the raw" or "Hidden folder", as the row spells it.
+    in property <string> photo-work-location;
     in-out property <string> sidecar-placement;
     in-out property <bool> xmp-sidecars;
     /// How many frames are open (a folder's, or one file opened on its
@@ -686,86 +687,94 @@ export component SettingsSheet inherits Rectangle {
                                 font-weight: Theme.weight-medium;
                                 color: Theme.text-secondary;
                             }
-                            HorizontalLayout {
-                                spacing: Theme.space-2;
-                                edits-go-words := Text { accessible-role: none; text: @tr("Edits go"); width: 68px; color: Theme.text; font-size: Theme.font-sm; vertical-alignment: center; }
-                                Segmented {
-                                    name: edits-go-words.text;
-                                    options: ["Beside the raw", "Hidden folder"];
-                                    labels: [@tr("Beside the raw"), @tr("Hidden folder")];
-                                    current <=> root.sidecar-placement;
-                                    selected => {
-                                        root.confirming = false;
-                                        root.placement-changed();
-                                    }
-                                }
-                            }
-                            Text {
-                                text: root.sidecar-placement == "Hidden folder"
-                                    ? @tr("In a hidden .greycard folder.")
-                                    : @tr("IMG_0001.CR3.gcd, beside the raw.");
-                                font-size: Theme.font-xs;
+                            if root.photo-work-location != "": Text {
+                                text: root.photo-work-location;
+                                font-size: Theme.font-sm;
                                 color: Theme.text-secondary;
                                 wrap: word-wrap;
                             }
-                            Text {
-                                text: @tr("Sidecars move when next saved.");
-                                font-size: Theme.font-xs;
-                                color: Theme.text-muted;
-                                wrap: word-wrap;
-                            }
-                            if root.open-frames > 0: VerticalLayout {
-                                spacing: Theme.space-2;
+                            if root.photo-work-location == "": VerticalLayout {
+                                HorizontalLayout {
+                                    spacing: Theme.space-2;
+                                    edits-go-words := Text { accessible-role: none; text: @tr("Edits go"); width: 68px; color: Theme.text; font-size: Theme.font-sm; vertical-alignment: center; }
+                                    Segmented {
+                                        name: edits-go-words.text;
+                                        options: ["Beside the raw", "Hidden folder"];
+                                        labels: [@tr("Beside the raw"), @tr("Hidden folder")];
+                                        current <=> root.sidecar-placement;
+                                        selected => {
+                                            root.confirming = false;
+                                            root.placement-changed();
+                                        }
+                                    }
+                                }
                                 Text {
-                                    text: !root.sidecars-written
-                                        ? @tr("Sidecars are not written this run (--no-sidecars), so none are moved.")
-                                        : root.sidecars-elsewhere < 0
-                                        ? @tr("Counting the sidecars of {}...", root.frames-words)
-                                        : root.sidecars-elsewhere == 0
-                                        ? @tr("Every sidecar of {} is in the chosen place.", root.frames-words)
-                                        : @tr("{} of {} is in the other place." | "{} of {} are in the other place." % root.sidecars-elsewhere, root.elsewhere-words, root.frames-words);
+                                    text: root.sidecar-placement == "Hidden folder"
+                                        ? @tr("In a hidden .greycard folder.")
+                                        : @tr("IMG_0001.CR3.gcd, beside the raw.");
                                     font-size: Theme.font-xs;
                                     color: Theme.text-secondary;
                                     wrap: word-wrap;
                                 }
-                                if !root.confirming: PanelButton {
-                                    text: root.open-frames == 1 ? @tr("Move the open frame's sidecar") : @tr("Move the open frames' sidecars");
-                                    icon: @image-url("../icons/folder-open.svg");
-                                    enabled: root.sidecars-written && root.sidecars-elsewhere > 0;
-                                    clicked => { root.confirming = true; }
+                                Text {
+                                    text: @tr("Sidecars move when next saved.");
+                                    font-size: Theme.font-xs;
+                                    color: Theme.text-muted;
+                                    wrap: word-wrap;
                                 }
-                                if root.confirming: HorizontalLayout {
+                                if root.open-frames > 0: VerticalLayout {
                                     spacing: Theme.space-2;
-                                    PanelButton {
-                                        text: @tr("Cancel");
-                                        clicked => { root.confirming = false; }
+                                    Text {
+                                        text: !root.sidecars-written
+                                            ? @tr("Sidecars are not written this run (--no-sidecars), so none are moved.")
+                                            : root.sidecars-elsewhere < 0
+                                            ? @tr("Counting the sidecars of {}...", root.frames-words)
+                                            : root.sidecars-elsewhere == 0
+                                            ? @tr("Every sidecar of {} is in the chosen place.", root.frames-words)
+                                            : @tr("{} of {} is in the other place." | "{} of {} are in the other place." % root.sidecars-elsewhere, root.elsewhere-words, root.frames-words);
+                                        font-size: Theme.font-xs;
+                                        color: Theme.text-secondary;
+                                        wrap: word-wrap;
                                     }
-                                    PanelButton {
-                                        text: @tr("Move {}", root.elsewhere-words);
-                                        primary: true;
-                                        clicked => {
-                                            root.confirming = false;
-                                            root.sidecars-move();
+                                    if !root.confirming: PanelButton {
+                                        text: root.open-frames == 1 ? @tr("Move the open frame's sidecar") : @tr("Move the open frames' sidecars");
+                                        icon: @image-url("../icons/folder-open.svg");
+                                        enabled: root.sidecars-written && root.sidecars-elsewhere > 0;
+                                        clicked => { root.confirming = true; }
+                                    }
+                                    if root.confirming: HorizontalLayout {
+                                        spacing: Theme.space-2;
+                                        PanelButton {
+                                            text: @tr("Cancel");
+                                            clicked => { root.confirming = false; }
+                                        }
+                                        PanelButton {
+                                            text: @tr("Move {}", root.elsewhere-words);
+                                            primary: true;
+                                            clicked => {
+                                                root.confirming = false;
+                                                root.sidecars-move();
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            if root.settings-note != "": Text {
-                                text: root.settings-note;
-                                font-size: Theme.font-xs;
-                                color: Theme.text-secondary;
-                                wrap: word-wrap;
-                            }
-                            Toggle {
-                                label: @tr("Write XMP sidecars");
-                                checked <=> root.xmp-sidecars;
-                                toggled => { root.xmp-changed(); }
-                            }
-                            Text {
-                                text: @tr("Rating, label and keywords, for Lightroom and darktable.");
-                                font-size: Theme.font-xs;
-                                color: Theme.text-muted;
-                                wrap: word-wrap;
+                                if root.settings-note != "": Text {
+                                    text: root.settings-note;
+                                    font-size: Theme.font-xs;
+                                    color: Theme.text-secondary;
+                                    wrap: word-wrap;
+                                }
+                                Toggle {
+                                    label: @tr("Write XMP sidecars");
+                                    checked <=> root.xmp-sidecars;
+                                    toggled => { root.xmp-changed(); }
+                                }
+                                Text {
+                                    text: @tr("Rating, label and keywords, for Lightroom and darktable.");
+                                    font-size: Theme.font-xs;
+                                    color: Theme.text-muted;
+                                    wrap: word-wrap;
+                                }
                             }
                             Rectangle { height: Theme.space-1; }
                             Text {

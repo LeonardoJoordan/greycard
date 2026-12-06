@@ -9039,8 +9039,240 @@ msgstr "Verificando..."
 msgid "the release page is open in the browser: {url}"
 msgstr "a página da versão está aberta no navegador: {url}"
 
+#: crates/greycard-slint/ui/panel/job-export.slint
+msgid "Output folder"
+msgstr "Pasta de saída"
+
+#: crates/greycard-slint/ui/panel/job-export.slint
+msgid "Job folder"
+msgstr "Pasta do trabalho"
+
+#: crates/greycard-slint/ui/panel/job-export.slint
+msgid "Choose…"
+msgstr "Escolher…"
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Choose output folder"
+msgstr "Escolher pasta de saída"
+
+#: crates/greycard-slint/ui/panel/job-export.slint
+msgid "Defer edited previews"
+msgstr "Adiar prévias editadas"
+
+#: crates/greycard-slint/ui/panel/job-export.slint
+msgid "Automatic exposure"
+msgstr "Exposição automática"
+
+#: crates/greycard-slint/ui/panel/job-export.slint
+msgid "Player too bright"
+msgstr "Jogador claro demais"
+
+#: crates/greycard-slint/ui/panel/job-export.slint
+msgid "Exposure varies with uniform"
+msgstr "Exposição variando com o uniforme"
+
+#: crates/greycard-slint/ui/panel/job-export.slint
+msgid "{} photos · JPEG 78"
+msgstr "{} fotos · JPEG 78"
+
+#: crates/greycard-slint/ui/panel/job-export.slint
+msgid "Apply edits and export"
+msgstr "Aplicar ajustes e exportar"
+
+#: crates/greycard-slint/ui/panel/job-export.slint
+msgid "Export job running…"
+msgstr "Exportando o trabalho…"
+
+#: crates/greycard-slint/ui/panel/job-export.slint
+msgid "Open output folder"
+msgstr "Abrir pasta de saída"
+
+#: crates/greycard-slint/ui/panel/job-export.slint
+msgid "Dismiss"
+msgstr "Dispensar"
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Could not start or open the export job. {error}"
+msgstr "Não foi possível iniciar ou abrir a exportação. {error}"
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Job completed with issues"
+msgstr "Trabalho concluído com falhas"
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Job completed successfully"
+msgstr "Trabalho concluído com sucesso"
+
+#: crates/greycard-ui/src/job_export.rs
+msgid ". {exported} of {total} photos exported"
+msgstr ". {exported} de {total} fotos exportadas"
+
+#: crates/greycard-ui/src/job_export.rs
+msgid ". Photos to check for exposure: {count}"
+msgstr ". Fotos para revisar por exposição: {count}"
+
+#: crates/greycard-ui/src/job_export.rs
+msgid ". See the log for details."
+msgstr ". Consulte o log para ver os detalhes."
+
 #~ msgid "no learned denoise in an X-Trans merge"
 #~ msgstr "sem redução de ruído aprendida ao mesclar X-Trans"
 
 #~ msgid "learned: not on X-Trans yet"
 #~ msgstr "aprendido: ainda não em X-Trans"
+
+#: crates/greycard-slint/ui/panel/job-export.slint
+msgid "Editing {} photos"
+msgstr "Editando {} fotos"
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Optimized export worker missing. Build greycard-cli in release mode."
+msgstr "Exportador otimizado ausente. Compile greycard-cli no modo release."
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Applying edits and exporting"
+msgstr "Aplicando ajustes e exportando"
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Calculating…"
+msgstr "Calculando…"
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "{done} of {total} photos processed"
+msgstr "{done} de {total} fotos processadas"
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Average speed · {rate} photos/s"
+msgstr "Velocidade média · {rate} fotos/s"
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Elapsed time · {time}"
+msgstr "Tempo decorrido · {time}"
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Estimated time left · {remaining}"
+msgstr "Tempo restante estimado · {remaining}"
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Photos completed successfully · {count}"
+msgstr "Fotos concluídas com sucesso · {count}"
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Failed photos · {count}"
+msgstr "Falhas · {count}"
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Total time · {time}"
+msgstr "Tempo total · {time}"
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Exported with issues · {count}"
+msgstr "Exportadas com ressalvas · {count}"
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Photos not processed · {count}"
+msgstr "Fotos não processadas · {count}"
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Photos to check for exposure · {count}"
+msgstr "Fotos para revisar por exposição · {count}"
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Return to editor"
+msgstr "Voltar ao editor"
+
+msgid "Export settings"
+msgstr "Configurações de exportação"
+
+msgid "Export settings…"
+msgstr "Configurações de exportação…"
+
+msgid "Save settings"
+msgstr "Salvar configurações"
+
+msgid "Include subfolders"
+msgstr "Incluir subpastas"
+
+msgid "Group by game code"
+msgstr "Organizar por código do jogo"
+
+msgid "Prefix names with capture date and time"
+msgstr "Adicionar data e hora da captura ao nome"
+
+msgid "{} photos"
+msgstr "{} fotos"
+
+msgid "Could not use the watermark. {error}"
+msgstr "Não foi possível usar a marca-d’água. {error}"
+
+msgid "Photos without capture date and time · {count}"
+msgstr "Fotos sem data e hora de captura · {count}"
+
+msgid ". Photos without capture date and time: {count}"
+msgstr ". Fotos sem data e hora de captura: {count}"
+
+msgid "Export diagnostics"
+msgstr "Diagnóstico da exportação"
+
+msgid "Separate photos for focus review"
+msgstr "Separar fotos para revisar o foco"
+
+msgid "Highlight copies · {count}"
+msgstr "Cópias em destaque · {count}"
+
+msgid "Photos to check for focus · {count}"
+msgstr "Fotos para revisar o foco · {count}"
+
+msgid "Photo work"
+msgstr "Trabalho de fotos"
+
+msgid "Resume work"
+msgstr "Retomar trabalho"
+
+msgid "Start new work"
+msgstr "Iniciar novo trabalho"
+
+msgid "Bring the edits saved beside these photos into the work folder?"
+msgstr "Trazer para a pasta de trabalho os ajustes salvos ao lado destas fotos?"
+
+msgid "Continue editing these photos or clear the current work and start over?"
+msgstr "Continuar editando estas fotos ou limpar o trabalho atual e começar do zero?"
+
+msgid "These photos belong to a different work. Starting it clears the current work’s saved edits."
+msgstr "Estas fotos são de outro trabalho. Iniciá-lo limpa os ajustes salvos do trabalho atual."
+
+msgid "Opening canceled"
+msgstr "Abertura cancelada"
+
+msgid "Could not open photo work: {err}"
+msgstr "Não foi possível abrir o trabalho de fotos: {err}"
+
+msgid "Finish the export before changing work."
+msgstr "Conclua a exportação antes de trocar de trabalho."
+
+msgid "into the current work folder"
+msgstr "para a pasta do trabalho atual"
+
+msgid "Cancel export"
+msgstr "Cancelar exportação"
+
+msgid "Confirm cancellation"
+msgstr "Confirmar cancelamento"
+
+msgid "Keep exporting"
+msgstr "Continuar exportando"
+
+msgid "Cancel this export? Photos already exported will be kept."
+msgstr "Cancelar esta exportação? As fotos já exportadas serão mantidas."
+
+msgid "Waiting for the current work to finish…"
+msgstr "Aguardando a conclusão do processamento em andamento…"
+
+msgid "Canceling export…"
+msgstr "Cancelando exportação…"
+
+msgid "Could not cancel the export: {error}"
+msgstr "Não foi possível cancelar a exportação: {error}"
+
+msgid "Export canceled"
+msgstr "Exportação cancelada"

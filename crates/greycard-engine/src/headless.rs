@@ -464,6 +464,28 @@ pub fn lent_line(lent: &Lent) -> String {
 /// window notes it. The worker's ops run on `lent` where it is a
 /// context.
 pub fn run(plan: Plan, lent: Lent) -> Finished {
+    run_with_progress(plan, lent, |_| {})
+}
+
+#[derive(Debug, Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct Progress {
+    pub exported: usize,
+    pub failed: usize,
+    pub incomplete: usize,
+}
+
+pub fn run_with_progress(plan: Plan, lent: Lent, progress: impl FnMut(Progress)) -> Finished {
+    run_with_options(plan, lent, None, None, || false, progress)
+}
+
+pub(crate) fn run_with_options(
+    plan: Plan,
+    lent: Lent,
+    exposure: Option<Arc<crate::exposure::Batch>>,
+    selection: Option<Arc<crate::export_selection::Selection>>,
+    cancel_requested: impl Fn() -> bool,
+    progress: impl FnMut(Progress),
+) -> Finished {
     if plan.frames.is_empty() {
         // Every frame was left out before the run.
         let line = match plan.waiting.first() {
@@ -494,11 +516,18 @@ pub fn run(plan: Plan, lent: Lent) -> Finished {
             line,
         };
     }
-    run_on(plan, lent)
+    run_on(plan, lent, exposure, selection, cancel_requested, progress)
 }
 
 /// [`run`], its folder there.
-fn run_on(plan: Plan, lent: Lent) -> Finished {
+fn run_on(
+    plan: Plan,
+    lent: Lent,
+    exposure: Option<Arc<crate::exposure::Batch>>,
+    selection: Option<Arc<crate::export_selection::Selection>>,
+    cancel_requested: impl Fn() -> bool,
+    mut progress: impl FnMut(Progress),
+) -> Finished {
     let Plan {
         frames,
         folder,
@@ -513,7 +542,10 @@ fn run_on(plan: Plan, lent: Lent) -> Finished {
     tracing::info!("{}", lent_line(&lent));
     let total = frames.len();
     let single = folder.is_none().then(|| frames[0].out.clone());
-    let set = Arc::new(queue::Set::new(total, folder, settings, on_exists).with_preset(preset));
+    let mut set = queue::Set::new(total, folder, settings, on_exists).with_preset(preset);
+    set.exposure = exposure;
+    set.selection = selection;
+    let set = Arc::new(set);
     tracing::info!(
         "exporting {} with no window: {}",
         match &single {
@@ -537,11 +569,18 @@ fn run_on(plan: Plan, lent: Lent) -> Finished {
     if let Ok(ctx) = lent {
         worker.set_context(ctx);
     }
+    if cancel_requested() {
+        set.cancel();
+    }
     worker.send(Job::ExportSet {
         set: set.clone(),
         frames,
     });
     let mut written = Vec::new();
+    let mut counts = Progress {
+        failed: waiting.len(),
+        ..Progress::default()
+    };
     let mut left_out = 0;
     // Of those, the frames without something other than a People mask
     // written empty, which the line words apart.
@@ -556,8 +595,17 @@ fn run_on(plan: Plan, lent: Lent) -> Finished {
             greycard_library::Roots::load(&greycard_library::Roots::path_beside(&index)).ok()?;
         (!roots.archives().is_empty()).then_some((index, roots))
     });
+    let cancel_interval = std::time::Duration::from_millis(200);
+    let mut next_cancel_check = std::time::Instant::now();
     loop {
-        let outcome = match rx.recv_timeout(std::time::Duration::from_secs(1)) {
+        if std::time::Instant::now() >= next_cancel_check {
+            if !set.is_canceled() && cancel_requested() {
+                set.cancel();
+                crate::export_diagnostics::event("cancel_accepted", || serde_json::json!({}));
+            }
+            next_cancel_check = std::time::Instant::now() + cancel_interval;
+        }
+        let outcome = match rx.recv_timeout(cancel_interval) {
             Ok(outcome) => outcome,
             // A frame takes as long as it takes; only a worker that is
             // gone ends the wait.
@@ -566,6 +614,11 @@ fn run_on(plan: Plan, lent: Lent) -> Finished {
         };
         match outcome {
             Outcome::SetFrameStarted { index, name, .. } => {
+                crate::export_diagnostics::event("frame_started", || {
+                    serde_json::json!({
+                        "index": index + 1, "photo": name,
+                    })
+                });
                 tracing::info!("{}", queue::progress_line(index, total, &name));
             }
             Outcome::SetFrameDone {
@@ -577,6 +630,34 @@ fn run_on(plan: Plan, lent: Lent) -> Finished {
                 ..
             } => {
                 let at = format!("{} of {total}", index + 1);
+                match &done {
+                    queue::Done::Exported { left_out, .. } => {
+                        counts.exported += 1;
+                        counts.incomplete += usize::from(!left_out.is_empty());
+                    }
+                    queue::Done::Failed { .. } => counts.failed += 1,
+                    _ => {}
+                }
+                crate::export_diagnostics::event("frame_result", || {
+                    use queue::Done;
+                    let photo = source.file_name().map(|name| name.to_string_lossy());
+                    let detail = match &done {
+                        Done::Exported { path, left_out, .. } => serde_json::json!({
+                            "state": "exported", "output": path, "left_out": left_out,
+                        }),
+                        Done::Failed { message } => {
+                            serde_json::json!({ "state": "failed", "error": message })
+                        }
+                        Done::Skipped { path } => {
+                            serde_json::json!({ "state": "skipped", "output": path })
+                        }
+                        Done::Canceled => serde_json::json!({ "state": "canceled" }),
+                    };
+                    serde_json::json!({
+                        "index": index + 1, "photo": photo, "result": detail, "counts": counts,
+                    })
+                });
+                progress(counts);
                 match done {
                     queue::Done::Exported {
                         path,
@@ -601,6 +682,10 @@ fn run_on(plan: Plan, lent: Lent) -> Finished {
                             missing_other += 1;
                         }
                         if let Some(placement) = placement {
+                            let _history = crate::export_diagnostics::span(
+                                "record_export_history",
+                                Some(&source),
+                            );
                             let exported = greycard_edit::Exported {
                                 file: path.to_string_lossy().into_owned(),
                                 preset: set.preset.clone(),

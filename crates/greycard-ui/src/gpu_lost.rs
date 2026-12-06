@@ -216,7 +216,7 @@ fn arguments(
 
 /// The program to start again: the AppImage itself rather than the
 /// binary in its mount, which goes with this process.
-fn program() -> Option<std::path::PathBuf> {
+pub(crate) fn program() -> Option<std::path::PathBuf> {
     let exe = std::env::current_exe().ok()?;
     Some(program_of(
         exe,

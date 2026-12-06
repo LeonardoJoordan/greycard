@@ -97,6 +97,7 @@ pub(crate) struct Launch {
     pub(crate) setup_ran: bool,
     /// `--also`: rows put in the set once the first frame is opened.
     pub(crate) also_at_start: Vec<usize>,
+    pub(crate) export_resume: Option<crate::job_export::BrowserResume>,
     /// A temperature to put on the panel once the file opens, for the
     /// preview check.
     pub(crate) preview_temperature: Option<f32>,

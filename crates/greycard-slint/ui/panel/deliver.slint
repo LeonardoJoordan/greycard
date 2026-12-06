@@ -52,6 +52,12 @@ component PositionGrid inherits Rectangle {
 }
 
 export component ExportSheet inherits Rectangle {
+    in property <bool> job-mode;
+    in-out property <int> exposure-mode;
+    in-out property <bool> group-games;
+    in-out property <bool> prefix-capture-time;
+    in-out property <bool> review-focus;
+    in property <string> job-settings-error;
     in property <string> file-name;
     /// The frames selected: two or more are exported as a set, into a
     /// folder, each under its own edit.
@@ -256,7 +262,7 @@ export component ExportSheet inherits Rectangle {
                     // Not while the queue's Clear is asked, nor while
                     // Export is off.
                     if (!e.repeat && !root.confirm-clear && root.sub-problem == "") {
-                        root.export-open = false;
+                        if (!root.job-mode) { root.export-open = false; }
                         root.export();
                     }
                     return accept;
@@ -269,12 +275,12 @@ export component ExportSheet inherits Rectangle {
                     padding-bottom: Theme.space-3;
                     spacing: Theme.space-2;
                     title := Text {
-                        text: root.set-count > 1 ? @tr("Export {n} frame" | "Export {n} frames" % root.set-count) : @tr("Export");
+                        text: root.job-mode ? @tr("Export settings") : root.set-count > 1 ? @tr("Export {n} frame" | "Export {n} frames" % root.set-count) : @tr("Export");
                         font-size: Theme.font-lg;
                         font-weight: Theme.weight-medium;
                         color: Theme.text;
                     }
-                    Text {
+                    if !root.job-mode: Text {
                         text: root.set-count > 1
                             ? @tr("{} and {n} other, each under its own edit" | "{} and {n} others, each under its own edit" % (root.set-count - 1), root.file-name)
                             : root.file-name;
@@ -283,6 +289,7 @@ export component ExportSheet inherits Rectangle {
                         color: Theme.text-secondary;
                     }
                     HorizontalLayout {
+                        visible: !root.job-mode;
                         spacing: Theme.space-2;
                         preset-words := Text { accessible-role: none; text: @tr("Preset"); width: root.label-column; overflow: elide; color: Theme.text; font-size: Theme.font-sm; vertical-alignment: center; }
                         presets := ComboBox {
@@ -301,7 +308,7 @@ export component ExportSheet inherits Rectangle {
                             vertical-alignment: center;
                         }
                     }
-                    if !root.naming: HorizontalLayout {
+                    if !root.job-mode && !root.naming: HorizontalLayout {
                         spacing: Theme.space-2;
                         padding-left: root.label-column + Theme.space-2;
                         save-as-button := PanelButton {
@@ -355,6 +362,33 @@ export component ExportSheet inherits Rectangle {
                         padding-top: Theme.space-3;
                         padding-bottom: Theme.space-3;
                         spacing: Theme.space-2;
+                        if root.job-mode: HorizontalLayout {
+                            spacing: Theme.space-2;
+                            Text {
+                                text: @tr("Automatic exposure");
+                                color: Theme.text;
+                                font-size: Theme.font-sm;
+                                vertical-alignment: center;
+                            }
+                            ComboBox {
+                                accessible-label: @tr("Automatic exposure");
+                                horizontal-stretch: 1;
+                                model: [@tr("Off"), @tr("Player too bright"), @tr("Exposure varies with uniform")];
+                                current-index <=> root.exposure-mode;
+                            }
+                        }
+                        if root.job-mode: Toggle {
+                            label: @tr("Group by game code");
+                            checked <=> root.group-games;
+                        }
+                        if root.job-mode: Toggle {
+                            label: @tr("Prefix names with capture date and time");
+                            checked <=> root.prefix-capture-time;
+                        }
+                        if root.job-mode: Toggle {
+                            label: @tr("Separate photos for focus review");
+                            checked <=> root.review-focus;
+                        }
                         HorizontalLayout {
                             spacing: Theme.space-2;
                             format-words := Text { accessible-role: none; text: @tr("Format"); width: root.label-column; overflow: elide; color: Theme.text; font-size: Theme.font-sm; vertical-alignment: center; }
@@ -367,7 +401,7 @@ export component ExportSheet inherits Rectangle {
                             enabled: root.export-format == "JPEG";
                             minimum: 50;
                             maximum: 100;
-                            default: 92;
+                            default: root.job-mode ? 78 : 92;
                             step: 1;
                             steps: Steps.whole;
                             value <=> root.export-quality;
@@ -448,7 +482,7 @@ export component ExportSheet inherits Rectangle {
                         }
                         // Typed, every export goes into it beside each frame
                         // with no chooser; left empty, the chooser asks.
-                        HorizontalLayout {
+                        if !root.job-mode: HorizontalLayout {
                             spacing: Theme.space-2;
                             subfolder-words := Text { accessible-role: none; text: @tr("Subfolder"); width: root.label-column; overflow: elide; color: Theme.text; font-size: Theme.font-sm; vertical-alignment: center; }
                             subfolder-field := LineEdit {
@@ -461,7 +495,7 @@ export component ExportSheet inherits Rectangle {
                         }
                         // Always there, so the sheet does not move as the
                         // field is typed in: blank when there is nothing to say.
-                        Text {
+                        if !root.job-mode: Text {
                             text: root.sub-name != "" ? @tr("Saved in {} beside each original.", root.sub-name)
                                 : root.sub-problem != "" ? root.sub-problem : " ";
                             color: root.sub-problem != "" ? Theme.warn-yellow : Theme.text-secondary;
@@ -470,7 +504,7 @@ export component ExportSheet inherits Rectangle {
                             // without a space never widens the sheet.
                             wrap: char-wrap;
                         }
-                        HorizontalLayout {
+                        if !root.job-mode: HorizontalLayout {
                             spacing: Theme.space-2;
                             name-2-words := Text { accessible-role: none; text: @tr("Name"); width: root.label-column; overflow: elide; color: Theme.text; font-size: Theme.font-sm; vertical-alignment: center; }
                             LineEdit {
@@ -483,13 +517,13 @@ export component ExportSheet inherits Rectangle {
                         // The first frame's file as the pattern names it,
                         // in the warning's color when the pattern names
                         // none and the frame's own name stands in.
-                        name-example-text := Text {
+                        if !root.job-mode: name-example-text := Text {
                             text: root.name-example != "" ? root.name-example : " ";
                             color: root.export-name-refused(root.export-name) ? Theme.warn-yellow : Theme.text-secondary;
                             font-size: Theme.font-sm;
                             wrap: char-wrap;
                         }
-                        HorizontalLayout {
+                        if !root.job-mode: HorizontalLayout {
                             spacing: Theme.space-2;
                             if-it-exists-words := Text { accessible-role: none; text: @tr("If it exists"); width: root.label-column; overflow: elide; color: Theme.text; font-size: Theme.font-sm; vertical-alignment: center; }
                             Segmented { name: if-it-exists-words.text; options: ["Increment", "Overwrite", "Skip"]; labels: [@tr("Increment"), @tr("Overwrite"), @tr("Skip")]; current <=> root.export-on-exists; }
@@ -692,7 +726,7 @@ export component ExportSheet inherits Rectangle {
                     // Where Export writes, in the footer rather than among
                     // the choices: it is what the button below acts on, so
                     // it stays in view with it however short the window.
-                    HorizontalLayout {
+                    if !root.job-mode: HorizontalLayout {
                         spacing: Theme.space-2;
                         Text { text: @tr("Folder"); width: root.label-column; overflow: elide; color: Theme.text; font-size: Theme.font-sm; vertical-alignment: center; }
                         folder-line-text := Text {
@@ -715,18 +749,26 @@ export component ExportSheet inherits Rectangle {
                             clicked => { root.export-open = false; }
                         }
                         // What Export would send, kept to be sent later.
-                        queue-add-button := PanelButton {
+                        if !root.job-mode: queue-add-button := PanelButton {
                             text: @tr("Add to queue");
                             clicked => { root.export-open = false; root.queue-add(); }
                         }
                     }
+                    if root.job-mode && root.job-settings-error != "": Text {
+                        text: root.job-settings-error;
+                        color: Theme.warn-yellow;
+                        wrap: word-wrap;
+                    }
                     // Into the folder the row shows, with no dialog.
                     export-button := PanelButton {
-                        text: @tr("Export");
-                        icon: @image-url("../icons/image-down.svg");
+                        text: root.job-mode ? @tr("Save settings") : @tr("Export");
+                        icon: root.job-mode ? @image-url("") : @image-url("../icons/image-down.svg");
                         primary: true;
                         enabled: root.sub-problem == "";
-                        clicked => { root.export-open = false; root.export(); }
+                        clicked => {
+                            if (!root.job-mode) { root.export-open = false; }
+                            root.export();
+                        }
                     }
                     // The queue's sets, one row each, the bin at its end
                     // taking that set out at once; past five rows the list

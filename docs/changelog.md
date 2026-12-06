@@ -38,6 +38,10 @@ design note behind it.
 - An export batch is 6 to 15% quicker: each frame's file is written
   while the next frame develops
   ([§762](https://github.com/jessolmstead/greycard/blob/master/docs/notes/762-an-exports-file-written-beside-the-next-develop.md)).
+- The finish skips work that changes nothing: straight curves, a
+  mixer with no band moved, a tint at no amount. A batch of 6 MP
+  JPEGs with masks exports about 11% quicker
+  ([§769](https://github.com/jessolmstead/greycard/blob/master/docs/notes/769-the-finish-skips-what-does-nothing.md)).
 
 ### Fixes
 

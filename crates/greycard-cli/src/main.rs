@@ -42,6 +42,12 @@ struct Cli {
 // Develop carries every setting; the size gap to Info is of no consequence.
 #[allow(clippy::large_enum_variant)]
 enum Command {
+    #[command(hide = true)]
+    RunExportJob {
+        folder: PathBuf,
+        #[arg(long)]
+        cpu: bool,
+    },
     /// Print what the file says about itself and what the engine makes of it
     Info { file: PathBuf },
     /// The lens database: where it is and what it has; with a file,
@@ -247,6 +253,9 @@ fn run() -> Result<u8> {
     let ran = match cli.command {
         // The two with an exit code of their own.
         Command::Export(args) => return export::export(args),
+        Command::RunExportJob { folder, cpu } => {
+            return greycard_engine::export_job::run(&folder, || export::lent(cpu));
+        }
         Command::Merge { kind } => return merge::run(kind),
         Command::Library { db, action } => library::library(db, action),
         Command::Info { file } => {

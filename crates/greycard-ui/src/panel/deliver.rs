@@ -1840,7 +1840,7 @@ pub(crate) fn set_frames_of(st: &mut State, app: &App, frames: &[usize]) -> SetF
 /// standing in from its row), and otherwise the sidecar beside it. The
 /// shift is the meta's and not the edit's, so it is taken as the set
 /// starts, a queued entry's included, rather than when it was queued.
-fn time_shift_of(st: &State, source: &Path) -> i64 {
+pub(crate) fn time_shift_of(st: &State, source: &Path) -> i64 {
     match st.file_by_path(source) {
         Some(f) => st.sidecars[f].meta.time_shift,
         None => greycard_edit::Sidecar::load_as_file(source)
@@ -2436,6 +2436,36 @@ fn choose_export_folder(state: &Rc<Shared>, app: &App) {
     });
 }
 
+pub(crate) fn choose_watermark(
+    app: &App,
+    current: &str,
+    selected: impl FnOnce(App, PathBuf) + Send + 'static,
+) {
+    let start = Path::new(current)
+        .parent()
+        .filter(|p| p.is_dir())
+        .map(Path::to_path_buf)
+        .or_else(dirs::picture_dir)
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let weak = app.as_weak();
+    chooser::choose_open(
+        tr!("Watermark"),
+        start,
+        ("PNG".into(), vec!["*.png".into(), "*.PNG".into()]),
+        move |chosen| {
+            let _ = weak.upgrade_in_event_loop(move |app| match chosen {
+                Ok(Some(path)) => selected(app, path),
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!("file chooser: {e:#}");
+                    app.set_status(chooser::chooser_failed(&e).into());
+                }
+            });
+        },
+    );
+}
+
 pub(crate) fn install(app: &App, state: &Rc<Shared>, worker: &Rc<Worker>) {
     {
         let (state, app_weak) = (state.clone(), app.as_weak());
@@ -2596,33 +2626,11 @@ pub(crate) fn install(app: &App, state: &Rc<Shared>, worker: &Rc<Worker>) {
             let Some(app) = app_weak.upgrade() else {
                 return;
             };
-            let current = app.get_export_mark_image().to_string();
-            let start = Path::new(&current)
-                .parent()
-                .filter(|p| p.is_dir())
-                .map(Path::to_path_buf)
-                .or_else(dirs::picture_dir)
-                .or_else(dirs::home_dir)
-                .unwrap_or_else(|| PathBuf::from("/"));
-            let weak = app.as_weak();
-            chooser::choose_open(
-                tr!("Watermark"),
-                start,
-                ("PNG".into(), vec!["*.png".into(), "*.PNG".into()]),
-                move |chosen| {
-                    let _ = weak.upgrade_in_event_loop(move |app| match chosen {
-                        Ok(Some(path)) => {
-                            app.set_export_mark_image(path.to_string_lossy().as_ref().into());
-                            app.set_export_mark_image_name(file_name(&path).into());
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            tracing::warn!("file chooser: {e:#}");
-                            app.set_status(chooser::chooser_failed(&e).into());
-                        }
-                    });
-                },
-            );
+            let current = app.get_export_mark_image();
+            choose_watermark(&app, current.as_str(), |app, path| {
+                app.set_export_mark_image(path.to_string_lossy().as_ref().into());
+                app.set_export_mark_image_name(file_name(&path).into());
+            });
         });
     }
     // Ctrl+E's question: the sheet's choices sent before, or the

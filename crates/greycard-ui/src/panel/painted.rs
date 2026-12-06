@@ -475,7 +475,7 @@ pub(crate) fn generate(st: &mut State, app: &App) -> bool {
         return false;
     }
     let edit = crate::panel::edit::read_edit(app, &st.develop.edit, st.develop.target);
-    crate::panel::edit::save_edit(st, edit);
+    crate::panel::edit::save_user_edit(st, app, edit);
     crate::panel::history::show_history(st, app);
     let state = crate::STATE.with(|s| s.borrow().clone());
     let worker = crate::WORKER.with(|w| w.borrow().clone());

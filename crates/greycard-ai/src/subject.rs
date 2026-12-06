@@ -147,7 +147,16 @@ impl Subject {
     /// The subject's matte, `SIZE`×`SIZE` in the model's stretched
     /// square; resample it to the image's shape.
     pub fn mask(&mut self, image: &Rgb8) -> Result<Mask> {
-        let planes = image.to_planes(SIZE, IMAGENET_MEAN, IMAGENET_STD);
+        self.mask_from_planes(Self::input_planes(image))
+    }
+
+    /// Prepare the model input before waiting for a shared session.
+    pub fn input_planes(image: &Rgb8) -> Vec<f32> {
+        image.to_planes(SIZE, IMAGENET_MEAN, IMAGENET_STD)
+    }
+
+    /// Run the same mask from an input already prepared by `input_planes`.
+    pub fn mask_from_planes(&mut self, planes: Vec<f32>) -> Result<Mask> {
         let input = Tensor::from_array(([1usize, 3, SIZE, SIZE], planes))?;
         let outputs = self
             .loaded

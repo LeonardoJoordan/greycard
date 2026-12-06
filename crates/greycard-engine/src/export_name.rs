@@ -57,6 +57,22 @@ pub fn read_shot(path: &Path) -> Shot {
     }
 }
 
+/// A sortable capture stamp in the camera's local time, with its edit's
+/// clock correction. With no readable capture time the file keeps its name.
+pub(crate) fn capture_stamp(shot: &Shot, shift: i64) -> Option<String> {
+    use chrono::{DateTime, Datelike};
+
+    let text = shot.taken.as_deref()?.trim();
+    if text.len() < 19 {
+        return None;
+    }
+    let seconds = greycard_core::exif::seconds_of(text)?.checked_add(shift)?;
+    let shifted = DateTime::from_timestamp(seconds, 0)?;
+    (1..=9999)
+        .contains(&shifted.year())
+        .then(|| shifted.format("%Y-%m-%d_%H-%M-%S").to_string())
+}
+
 /// What a pattern fills from one frame, the `seq`th of the export. The
 /// day is the capture time moved by the shift, as the export's own
 /// dates are; with none, the day the file was last written, and with
@@ -196,6 +212,29 @@ fn said(pattern: &str, e: &PatternError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filename_stamp_uses_the_corrected_wall_clock_and_requires_a_time() {
+        let stamp = |text: &str, shift| {
+            capture_stamp(
+                &Shot {
+                    taken: Some(text.into()),
+                    ..Shot::default()
+                },
+                shift,
+            )
+        };
+        assert_eq!(
+            stamp("2026:11:29 23:59:50", 20).as_deref(),
+            Some("2026-11-30_00-00-10")
+        );
+        assert_eq!(
+            stamp("2026-11-29T11:22:33.112-03:00", 0).as_deref(),
+            Some("2026-11-29_11-22-33")
+        );
+        assert_eq!(stamp("2026-11-29", 0), None);
+        assert_eq!(stamp("2026:02:30 11:22:33", 0), None);
+    }
 
     #[test]
     fn name_is_the_source_s_own_and_reads_nothing() {

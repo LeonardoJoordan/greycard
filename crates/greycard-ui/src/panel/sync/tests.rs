@@ -1455,6 +1455,52 @@ fn apply_preset_names_the_open_frame_among_a_left_off_profile() {
     assert_eq!(st.sidecars[1].current().camera.profile.name(), "r5");
 }
 
+#[test]
+fn deferred_batch_preset_keeps_each_frames_exposure_and_white_balance() {
+    let app = window(2);
+    let (state, worker) = state_for(&app, folder(2));
+    let mut edits = [Edit::default(), Edit::default()];
+    for (i, edit) in edits.iter_mut().enumerate() {
+        edit.light.exposure = if i == 0 { -0.75 } else { 0.5 };
+        edit.white_balance = WhiteBalance::Custom {
+            temperature: 4500.0 + i as f64 * 1000.0,
+            tint: 0.0,
+        };
+        state.borrow_mut().sidecars[i].record(edit.clone());
+    }
+    app.invoke_select(0);
+    state.borrow_mut().views.picked = vec![0, 1];
+    app.set_job_defer_previews(true);
+    app.invoke_job_preview_mode(true);
+    let generation = state.borrow().develop.generation;
+
+    let mut style = Edit::default();
+    style.light.exposure = 2.0;
+    style.light.tone.contrast = 0.3;
+    style.white_balance = WhiteBalance::Custom {
+        temperature: 3200.0,
+        tint: 0.0,
+    };
+    let preset = Preset::from_edit("Delivery", &style, &[Section::Light, Section::WhiteBalance]);
+    preset_pressed(&state, &app, &worker, preset);
+
+    let st = state.borrow();
+    assert_eq!(st.current, Some(0));
+    assert_eq!(app.get_contrast(), 0.3);
+    assert_eq!(st.develop.generation, generation);
+    assert!(worker.edited().develops_deferred());
+    for (sidecar, before) in st.sidecars.iter().zip(edits) {
+        let after = sidecar.current();
+        assert_eq!(after.light.exposure, before.light.exposure);
+        assert_eq!(after.white_balance, before.white_balance);
+        assert_eq!(after.light.tone.contrast, 0.3);
+    }
+    drop(st);
+    app.invoke_select(1);
+    assert_eq!(app.get_exposure(), 0.5);
+    assert_eq!(app.get_contrast(), 0.3);
+}
+
 /// A single-frame click that leaves the camera profile off says
 /// so too, the same tail a set's report gives a left-off frame,
 /// and — outside culling — those words survive a real develop

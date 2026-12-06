@@ -14,13 +14,15 @@ use crate::naming::safe;
 use greycard_core::output::Resolved;
 use greycard_edit::Edit;
 use greycard_render::export::{Format, OnExists, Settings};
+use std::cell::OnceCell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// One frame of a set: the file, the edit it is written under, and
 /// where it goes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Frame {
     pub source: PathBuf,
     pub edit: Edit,
@@ -105,6 +107,8 @@ pub struct Set {
     /// The export preset the sheet was when the set began, for each
     /// frame's history; none when the sheet was not one as saved.
     pub preset: Option<String>,
+    pub(crate) exposure: Option<std::sync::Arc<crate::exposure::Batch>>,
+    pub(crate) selection: Option<std::sync::Arc<crate::export_selection::Selection>>,
     pub started: std::time::Instant,
     canceled: AtomicBool,
     tally: Mutex<Tally>,
@@ -124,6 +128,8 @@ impl Set {
             settings,
             on_exists,
             preset: None,
+            exposure: None,
+            selection: None,
             started: std::time::Instant::now(),
             canceled: AtomicBool::new(false),
             tally: Mutex::new(Tally::default()),
@@ -133,6 +139,18 @@ impl Set {
     /// The set, with `preset` as the export preset it was begun under.
     pub fn with_preset(self, preset: Option<String>) -> Self {
         Self { preset, ..self }
+    }
+
+    pub(crate) fn exposure_at(&self, index: usize) -> Option<crate::exposure::Frame<'_>> {
+        self.exposure
+            .as_deref()
+            .map(|batch| crate::exposure::Frame { batch, index })
+    }
+
+    pub(crate) fn reviews_focus(&self) -> bool {
+        self.selection
+            .as_ref()
+            .is_some_and(|selection| selection.focus)
     }
 
     /// The set, each frame into `sub` under its own folder when it has
@@ -327,26 +345,49 @@ pub fn named_as(
     format: Format,
     on_exists: OnExists,
 ) -> Vec<(PathBuf, Option<PathBuf>)> {
+    named_in(sources, stems, &[], folder, sub, format, on_exists)
+}
+
+/// Like `named_as`, allowing a destination folder for each frame.
+pub(crate) fn named_in(
+    sources: &[(PathBuf, Option<String>)],
+    stems: &[String],
+    folders: &[PathBuf],
+    folder: Option<&Path>,
+    sub: Option<&Path>,
+    format: Format,
+    on_exists: OnExists,
+) -> Vec<(PathBuf, Option<PathBuf>)> {
     let key = |p: &Path| p.to_string_lossy().to_lowercase();
     // Every source of the set is taken before any name is given: a
     // frame's export must never land on another frame's file (a raw's
     // `X.jpg` on the camera's `X.JPG`, which a case-blind file system
     // holds as one), or that frame would be read back from the export.
-    let mut taken: Vec<String> = sources.iter().map(|(s, _)| key(s)).collect();
+    let mut taken: HashSet<String> = sources.iter().map(|(s, _)| key(s)).collect();
+    // An existing output path can also be a symlink to an original.
+    // Build the index once when a candidate has a canonical path.
+    let originals = OnceCell::<HashSet<PathBuf>>::new();
+    let aliases_source = |path: &Path| {
+        path.canonicalize().is_ok_and(|canonical| {
+            originals
+                .get_or_init(|| {
+                    sources
+                        .iter()
+                        .filter_map(|(source, _)| source.canonicalize().ok())
+                        .collect()
+                })
+                .contains(&canonical)
+        })
+    };
     // Under Increment a file already there is taken too, so a pair
     // sharing a name goes to the next two free ones (`X-1`, `X-2`)
     // rather than the second hunting past the first on its own.
     // Overwrite and Skip leave the name to the policy.
-    let clashes = |path: &Path, taken: &[String]| {
-        taken.contains(&key(path))
-            || sources.iter().any(|(s, _)| same_file(path, s))
-            || (on_exists == OnExists::Increment && path.exists())
-    };
     // A folder chosen that is a frame's own is beside it all the same:
     // the camera's `X.JPG` there is never offered to be written over by
     // the raw's `X.jpg`. Asked once a folder of the set, not a frame,
     // since the file system is asked.
-    let mut own_chosen: std::collections::HashMap<PathBuf, bool> = Default::default();
+    let mut own_chosen = std::collections::HashMap::new();
     sources
         .iter()
         .enumerate()
@@ -365,11 +406,12 @@ pub fn named_as(
             };
             let ext = format.extension();
             let own = || source.parent().map(Path::to_path_buf).unwrap_or_default();
-            let (folder, beside) = match (folder, sub) {
+            let destination = folders.get(position).map(PathBuf::as_path).or(folder);
+            let (folder, beside) = match (destination, sub) {
                 (Some(f), _) => {
                     let mine = *own_chosen
-                        .entry(own())
-                        .or_insert_with_key(|own| same_file(f, own));
+                        .entry((f, own()))
+                        .or_insert_with_key(|(f, own)| same_file(f, own));
                     (f.to_path_buf(), mine)
                 }
                 (None, Some(sub)) => (own().join(sub), false),
@@ -382,12 +424,16 @@ pub fn named_as(
             let base = path.clone();
             let mut n = 1;
             let mut moved = false;
-            while clashes(&path, &taken) {
-                moved |= on_exists == OnExists::Increment && path.exists();
+            loop {
+                let on_disk = on_exists == OnExists::Increment && path.exists();
+                if !on_disk && !taken.contains(&key(&path)) && !aliases_source(&path) {
+                    break;
+                }
+                moved |= on_disk;
                 path = greycard_core::output::numbered(&base, n);
                 n += 1;
             }
-            taken.push(key(&path));
+            taken.insert(key(&path));
             (path, moved.then_some(base))
         })
         .collect()
@@ -399,10 +445,8 @@ fn same_file(a: &Path, b: &Path) -> bool {
     if a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase() {
         return true;
     }
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
+    a.canonicalize()
+        .is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b))
 }
 
 /// "1 frame", "3 frames".
@@ -787,6 +831,38 @@ mod tests {
         assert_eq!(chosen, vec![b.join("IMG_1.jpg")]);
         assert_eq!(place(None, Some(sub)), "into export beside their files");
         assert_eq!(place(Some(b), Some(sub)), "to b");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_destination_symlink_to_another_original_is_numbered_under_every_policy() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let dir = crate::testing::scratch_dir("export-names-alias");
+        let out = dir.join("out");
+        fs::create_dir(&out).unwrap();
+        let sources = [dir.join("A.JPG"), dir.join("B.JPG")];
+        for source in &sources {
+            fs::write(source, b"original").unwrap();
+        }
+        let alias = out.join("A.jpg");
+        symlink(sources[1].canonicalize().unwrap(), &alias).unwrap();
+
+        for policy in [OnExists::Increment, OnExists::Overwrite, OnExists::Skip] {
+            assert_eq!(
+                named(&sources, Some(&out), None, Format::Jpeg, policy),
+                vec![
+                    (
+                        out.join("A-1.jpg"),
+                        (policy == OnExists::Increment).then(|| alias.clone())
+                    ),
+                    (out.join("B.jpg"), None)
+                ],
+                "{policy:?}"
+            );
+        }
+        crate::testing::remove_dir_retry(&dir);
     }
 
     /// A High Res Shot's merge and its single frame into one folder:

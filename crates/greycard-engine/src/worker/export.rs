@@ -1,6 +1,8 @@
 //! The export path: opening a frame for it, and writing its picture.
 
 use super::*;
+use crate::export_diagnostics as diagnostics;
+use crate::exposure;
 use crate::walk::NoLearned;
 
 /// The open file to be written to `path` under `edit` at `turn`:
@@ -36,6 +38,8 @@ pub(super) fn export_open(
         written,
         lens,
         developed: crate::memory::pixels(&f.walked().facts(turn)),
+        review_exposure: false,
+        focus: None,
     };
     Ok((unwritten, left_out))
 }
@@ -94,9 +98,21 @@ pub(super) struct Unwritten {
     /// The frame's own pixels, as developed ([`crate::memory::pixels`]),
     /// whatever size it is written at.
     developed: u64,
+    pub(super) review_exposure: bool,
+    pub(super) focus: Option<crate::export_selection::Reading>,
 }
 
 impl Unwritten {
+    /// Use the name resolved by the set when it reaches this frame.
+    pub(super) fn at(mut self, path: PathBuf) -> Self {
+        self.set_path(path);
+        self
+    }
+
+    pub(super) fn set_path(&mut self, path: PathBuf) {
+        self.written.path = path;
+    }
+
     /// The file encoded and written.
     pub fn write(&self) -> Result<(), String> {
         write_rendered(&self.rendered, &self.edit, &self.written, self.lens.clone())
@@ -190,28 +206,162 @@ pub(super) fn export_other(
     deliver: &Deliver,
     settings: &greycard_render::export::Settings,
     path: &std::path::Path,
+    exposure: Option<exposure::Frame<'_>>,
+    review_focus: bool,
 ) -> Result<(Edit, Unwritten, Vec<String>), String> {
+    let _frame = diagnostics::span("render_serial", Some(&frame.source));
     let (input, metadata) = timed_open(&frame.source).map_err(|e| format!("{e:#}"))?;
+    export_decoded(
+        frame,
+        (input, metadata),
+        ai,
+        cache,
+        lenses,
+        gpu,
+        deliver,
+        settings,
+        path,
+        exposure,
+        review_focus,
+    )
+}
+
+/// Try the same export with the set's shared Subject session. A frame
+/// that needs the engine's GPU context or its retry path is left to the
+/// ordinary export worker.
+pub(super) fn export_pipelined(
+    frame: &crate::queue::Frame,
+    file: &super::shelf::FileKey,
+    subject: Arc<crate::ai::ExportSubject>,
+    lenses: Option<&greycard_lens::Database>,
+    deliver: &Deliver,
+    settings: &greycard_render::export::Settings,
+    exposure: Option<exposure::Frame<'_>>,
+    review_focus: bool,
+) -> Option<(Edit, Unwritten)> {
+    let _frame = diagnostics::span("render_pipeline", Some(&frame.source));
+    // Key the mask to the source about to be decoded. A replacement
+    // while the frame is in flight must not give its mask the new key.
+    let print = crate::mask_base::print(
+        Some(&frame.source),
+        &frame.edit,
+        frame.turn,
+        crate::mask_base::Size::Full,
+    );
+    let decoded = timed_open(&frame.source).ok()?;
+    let facts = decoded.0.walked().facts(frame.turn % 4);
+    if subject.stopped()
+        || super::shelf::FileKey::of(&frame.source).as_ref() != Some(file)
+        || crate::memory::pixels(&facts) > super::export_pipeline::MAX_PIXELS
+    {
+        return None;
+    }
+    let purpose = crate::stages::Purpose::Export(Box::new(settings.clone()));
+    let stages = crate::stages::stages(&frame.edit, &purpose, &facts, lenses);
+    if crate::walk::plan(&stages, &purpose, true).contains(&crate::walk::Place::Gpu) {
+        return None;
+    }
+    let mut ai = Ai::new();
+    ai.use_export_subject(subject, print);
+    let (edit, unwritten, left_out) = export_decoded(
+        frame,
+        decoded,
+        &mut ai,
+        None,
+        lenses,
+        &mut None,
+        deliver,
+        settings,
+        &frame.out,
+        exposure,
+        review_focus,
+    )
+    .ok()?;
+    left_out.is_empty().then_some((edit, unwritten))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_decoded(
+    frame: &crate::queue::Frame,
+    (input, metadata): (Input, greycard_core::decode::RawMetadata),
+    ai: &mut Ai,
+    cache: Option<&greycard_ai::DenoiseCache>,
+    lenses: Option<&greycard_lens::Database>,
+    gpu: &mut Option<greycard_gpu::Context>,
+    deliver: &Deliver,
+    settings: &greycard_render::export::Settings,
+    path: &std::path::Path,
+    exposure: Option<exposure::Frame<'_>>,
+    review_focus: bool,
+) -> Result<(Edit, Unwritten, Vec<String>), String> {
     let edit = seeded(&frame.edit, frame.seed_blend, Some(&input));
     ai.forget(Some(frame.source.clone()));
     let lens_words = lens_left_out(&input, &edit, lenses);
     let lens = lens_named(&input, &edit, lenses);
     let developed = crate::memory::pixels(&input.walked().facts(frame.turn % 4));
-    let (rendered, mut left_out) = walk_export(
+    let mut models = WorkerModels::new(ai, cache, deliver, 0);
+    let develop = diagnostics::span("develop", Some(&frame.source));
+    let (image, finish, mut left_out) = develop_export(
         input,
         &edit,
         frame.turn % 4,
         // A set frame is no develop of the window's: its fills are
         // said under the generation no develop has.
-        &mut WorkerModels::new(ai, cache, deliver, 0),
+        &mut models,
         lenses,
         gpu,
         settings,
     )?;
+    drop(develop);
     left_out.extend(lens_words);
+    let focus = if review_focus {
+        let _focus = diagnostics::span("focus_review_score", Some(&frame.source));
+        models
+            .preset_subject_mask(&finish)
+            .0
+            .and_then(|(raster, inverted)| {
+                crate::export_selection::read_focus(&image, &raster, inverted, &metadata)
+            })
+    } else {
+        None
+    };
+    let mut render_edit = edit.clone();
+    let mut review_exposure = false;
+    if let Some(exposure::Frame { batch, index }) = exposure {
+        let _exposure = diagnostics::span("auto_exposure", Some(&frame.source));
+        let decision = models
+            .exposure_mask(&image, &finish)
+            .map_or(exposure::Decision::Review, |(raster, inverted)| {
+                batch.decide(index, &image, &edit, finish.kind, &raster, inverted)
+            });
+        match decision {
+            exposure::Decision::Adjust { stops, review } => {
+                render_edit.light = edit.light.effective();
+                render_edit.light.enabled = true;
+                render_edit.light.exposure += stops;
+                review_exposure = review;
+                tracing::info!(
+                    "automatic exposure: {} {stops:+.2} EV",
+                    frame.source.display()
+                );
+            }
+            exposure::Decision::Review => review_exposure = true,
+            exposure::Decision::Keep => {}
+        }
+        if review_exposure {
+            tracing::info!(
+                "automatic exposure: {} needs review",
+                frame.source.display()
+            );
+        }
+    }
+    let rendered = {
+        let _finish = diagnostics::span("finish_pixels", Some(&frame.source));
+        timed_finish(&image, &render_edit, &finish, settings)?
+    };
     let unwritten = Unwritten {
         rendered,
-        edit: edit.clone(),
+        edit: render_edit,
         written: Written {
             settings: settings.clone(),
             path: path.to_path_buf(),
@@ -221,6 +371,8 @@ pub(super) fn export_other(
         },
         lens,
         developed,
+        review_exposure,
+        focus,
     };
     Ok((edit, unwritten, left_out))
 }
@@ -231,6 +383,7 @@ pub(super) fn export_other(
 /// `settings` with its border and mark: the file's pixels. Beside
 /// them, what of the edit was left out, in [`left_out_of`]'s words and
 /// then [`learned_masks`]'.
+#[cfg(test)]
 pub(super) fn walk_export(
     input: Input,
     edit: &Edit,
@@ -240,6 +393,21 @@ pub(super) fn walk_export(
     gpu: &mut Option<greycard_gpu::Context>,
     settings: &greycard_render::export::Settings,
 ) -> Result<(greycard_render::export::Rendered, Vec<String>), String> {
+    let (image, finish, left_out) =
+        develop_export(input, edit, turn, models, lenses, gpu, settings)?;
+    let rendered = timed_finish(&image, edit, &finish, settings)?;
+    Ok((rendered, left_out))
+}
+
+fn develop_export(
+    input: Input,
+    edit: &Edit,
+    turn: u8,
+    models: &mut WorkerModels<'_>,
+    lenses: Option<&greycard_lens::Database>,
+    gpu: &mut Option<greycard_gpu::Context>,
+    settings: &greycard_render::export::Settings,
+) -> Result<(Arc<WorkingImage>, crate::finish::FinishInput, Vec<String>), String> {
     let mut kept = crate::walk::Kept::new();
     let (image, finish, left_out) = walk_for_export(
         input.walked(),
@@ -251,9 +419,7 @@ pub(super) fn walk_export(
         &mut kept,
         gpu,
     )?;
-    drop(kept);
-    let rendered = timed_finish(&image, edit, &finish, settings)?;
-    Ok((rendered, left_out))
+    Ok((image, finish, left_out))
 }
 
 /// [`crate::finish::finish_file`], its time in the log.
@@ -406,6 +572,7 @@ fn write_rendered(
     written: &Written,
     lens: Option<greycard_core::exif::LensName>,
 ) -> Result<(), String> {
+    let _encode = diagnostics::span("encode_and_write", written.source.as_deref());
     let shifted = written.metadata.as_deref().map(|m| {
         let mut m = greycard_core::exif::with_capture_shifted(m, written.time_shift);
         if let Some(lens) = &lens {
@@ -422,13 +589,17 @@ fn write_rendered(
         edit: Some(edit.to_json()),
     };
     let started = Instant::now();
-    greycard_render::export::write(
+    greycard_render::export::write_with(
         rendered,
         // The sheet's words in the file's XMP as the frame was made.
         &written.settings.for_edit(edit),
         &written.path,
         shifted.as_ref(),
         &origin,
+        |path, bytes| {
+            let _write = diagnostics::span("write_file", Some(path));
+            std::fs::write(path, bytes)
+        },
     )
     .map_err(|e| format!("{e:#}"))?;
     tracing::info!(
@@ -471,6 +642,8 @@ mod tests {
             },
             lens: None,
             developed: 61_000_000,
+            review_exposure: false,
+            focus: None,
         };
         let eight = || Pixels::Eight(vec![0; 15_000]);
         let tiff = unwritten(

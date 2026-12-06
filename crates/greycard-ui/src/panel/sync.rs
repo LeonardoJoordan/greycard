@@ -1207,7 +1207,13 @@ pub(crate) fn apply_preset(
 /// The preset's click, from the callback: a request for the
 /// selection's sidecars, and the preset over exactly those frames once
 /// they are in.
-pub(crate) fn preset_pressed(state: &Rc<Shared>, app: &App, worker: &Rc<Worker>, preset: Preset) {
+pub(crate) fn preset_pressed(
+    state: &Rc<Shared>,
+    app: &App,
+    worker: &Rc<Worker>,
+    mut preset: Preset,
+) {
+    super::batch_edit::flush(&mut state.borrow_mut(), app);
     let paths: Vec<crate::versions::Key> = {
         let st = state.borrow();
         chosen_frames(&st)
@@ -1215,6 +1221,9 @@ pub(crate) fn preset_pressed(state: &Rc<Shared>, app: &App, worker: &Rc<Worker>,
             .filter_map(|c| st.key_of(c))
             .collect()
     };
+    if paths.len() > 1 && app.get_job_defer_previews() {
+        preserve_batch_exposure_and_white_balance(&mut preset);
+    }
     crate::rows::request(
         state,
         app,
@@ -1236,6 +1245,21 @@ pub(crate) fn preset_pressed(state: &Rc<Shared>, app: &App, worker: &Rc<Worker>,
             );
         }),
     );
+}
+
+/// Delivery preparation keeps the per-frame exposure and white balance.
+/// The rest of Light still applies, including when saved as a whole section.
+fn preserve_batch_exposure_and_white_balance(preset: &mut Preset) {
+    let carries_light = preset.sections.contains(&Section::Light);
+    preset
+        .sections
+        .retain(|s| !matches!(s, Section::WhiteBalance | Section::Light));
+    preset.parts.retain(|p| *p != Part::LightExposure);
+    if carries_light {
+        preset
+            .parts
+            .extend(Section::Light.parts().filter(|p| *p != Part::LightExposure));
+    }
 }
 
 /// [`apply_preset`] over `frames` rather than the selection. The frame

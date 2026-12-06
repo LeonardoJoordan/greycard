@@ -554,6 +554,7 @@ pub(crate) fn chosen_frames(st: &State) -> Vec<usize> {
 /// click in a folder of hundreds touches two rows and not all of
 /// them.
 pub(crate) fn show_set(st: &mut State, app: &App) {
+    super::batch_edit::flush(st, app);
     let chosen_set = chosen_frames(st);
     let model = app.get_thumbs();
     for (row, &f) in st.views.shown.iter().enumerate() {
@@ -566,6 +567,7 @@ pub(crate) fn show_set(st: &mut State, app: &App) {
         }
     }
     app.set_set_count(chosen_set.len().max(1) as i32);
+    app.set_job_frame_count(chosen_set.len() as i32);
     crate::panel::cull::show_back(st, app);
     crate::panel::words::show_frame_words(st, app);
 }
@@ -2109,6 +2111,17 @@ pub(crate) fn open_folder_on(
     dir: &Path,
     left: Option<PathBuf>,
 ) {
+    open_folder_listing(state, app, worker, dir, left, false);
+}
+
+fn open_folder_listing(
+    state: &Rc<Shared>,
+    app: &App,
+    worker: &Rc<Worker>,
+    dir: &Path,
+    left: Option<PathBuf>,
+    recursive: bool,
+) {
     // A folder opened by hand while the index is still opening wins
     // over the view the launch asked for: that view is not opened
     // over it once the index is open.
@@ -2124,7 +2137,11 @@ pub(crate) fn open_folder_on(
         state,
         app,
         worker,
-        crate::roots::Listing::Folder(dir.to_path_buf()),
+        if recursive {
+            crate::roots::Listing::FolderWithSubfolders(dir.to_path_buf())
+        } else {
+            crate::roots::Listing::Folder(dir.to_path_buf())
+        },
         select,
     );
 }
@@ -2427,6 +2444,7 @@ fn follow_paths(st: &mut State, was: &Path, to: &Path) {
                 overrides_at_start: _,
                 setup_ran: _,
                 also_at_start: _,
+                export_resume: _,
                 preview_temperature: _,
                 show_mask: _,
                 show_patch: _,
@@ -2658,6 +2676,7 @@ fn follow_paths(st: &mut State, was: &Path, to: &Path) {
                 shown_white: _,
                 debounce: _,
                 save_timer: _,
+                batch_edit: _,
                 image_size: _,
                 zoom: _,
                 mat: _,
@@ -4026,6 +4045,7 @@ pub(crate) fn install(app: &App, state: &Rc<Shared>, worker: &Rc<Worker>) {
                     .unwrap_or_else(|| PathBuf::from("/"))
             };
             let app_weak = app.as_weak();
+            let recursive = app.get_open_folder_subfolders();
             app.set_status(tr!("choosing a folder to open...").into());
             chooser::choose_folder(tr!("Open folder"), start, move |chosen| {
                 let app_weak = app_weak.clone();
@@ -4044,7 +4064,9 @@ pub(crate) fn install(app: &App, state: &Rc<Shared>, worker: &Rc<Worker>) {
                         return;
                     };
                     match chosen {
-                        Ok(Some(dir)) => open_folder(&state, &app, &worker, &dir),
+                        Ok(Some(dir)) => {
+                            open_folder_listing(&state, &app, &worker, &dir, None, recursive)
+                        }
                         Ok(None) => app.set_status(tr!("open folder canceled").into()),
                         Err(e) => {
                             tracing::warn!("file chooser: {e:#}");

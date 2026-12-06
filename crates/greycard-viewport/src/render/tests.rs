@@ -9050,6 +9050,7 @@ fn the_curve_taps_are_the_scopes_where_nothing_follows_them() {
     let mut colored = view.clone();
     let mut lut = shifted.bake();
     lut.tone = view.curves.tone;
+    lut.identity = view.curves.identity;
     colored.curves = lut;
     let (bins, out) = renderer.histogram_at(&colored, Tap::AfterCurves, None);
     assert!(

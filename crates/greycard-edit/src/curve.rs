@@ -34,7 +34,17 @@ pub struct CurveLut {
     pub color: [[f32; 2]; LUT_SIZE],
     /// Any shift at all, so a finish can skip the round trip to Oklab.
     pub shaded: bool,
+    /// The tone tables are the diagonal, every entry within
+    /// [`IDENTITY_TOLERANCE`] of its own input, so a finish can skip
+    /// the round trip into the encoding the tables are read in.
+    pub identity: bool,
 }
+
+/// How far a tone table's entry may stand from its input and the
+/// table still count as the diagonal ([`CurveLut::identity`]): the
+/// splines through a curve's two ends land within a few ulps of it,
+/// and a millionth is a two-hundred-thousandth of an 8-bit level.
+pub const IDENTITY_TOLERANCE: f32 = 1e-6;
 
 /// Which curve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -347,6 +357,7 @@ impl Curves {
             tone: [[0.0f32; 4]; LUT_SIZE],
             color: [[0.0f32; 2]; LUT_SIZE],
             shaded: false,
+            identity: false,
         };
         if self.enabled {
             let master = Spline::new(&self.rgb);
@@ -368,6 +379,10 @@ impl Curves {
                 *entry = [x; 4];
             }
         }
+        lut.identity = lut.tone.iter().enumerate().all(|(i, entry)| {
+            let x = i as f32 / (LUT_SIZE - 1) as f32;
+            entry.iter().all(|&y| (y - x).abs() <= IDENTITY_TOLERANCE)
+        });
         // A color curve short of two points is the level line, not
         // the diagonal the spline would fall back to.
         let level = flat();
@@ -607,6 +622,45 @@ mod tests {
         ] {
             assert_eq!(curves.taken_in(curve, 1, 0.3), 0.3);
         }
+    }
+
+    /// Curves left straight bake to the diagonal, switched on or off
+    /// and with the parametric curve's splits anywhere; any curve moved
+    /// does not, nor a parametric amount alone.
+    #[test]
+    fn straight_curves_bake_to_the_identity() {
+        for enabled in [true, false] {
+            let straight = Curves {
+                enabled,
+                ..Default::default()
+            };
+            assert!(straight.bake().identity, "enabled {enabled}");
+            let mut split = straight.clone();
+            split.parametric.splits = [0.2, 0.45, 0.8];
+            assert!(split.bake().identity, "enabled {enabled}");
+        }
+        assert!(!every_stage().bake().identity);
+        assert!(
+            Curves {
+                enabled: false,
+                ..every_stage()
+            }
+            .bake()
+            .identity
+        );
+        let lifted = Curves {
+            parametric: Parametric {
+                shadows: 0.1,
+                ..Parametric::default()
+            },
+            ..Curves::default()
+        };
+        assert!(!lifted.bake().identity);
+        let red = Curves {
+            red: vec![[0.0, 0.0], [0.5, 0.52], [1.0, 1.0]],
+            ..Curves::default()
+        };
+        assert!(!red.bake().identity);
     }
 
     #[test]

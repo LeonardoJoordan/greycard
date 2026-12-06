@@ -35,6 +35,7 @@ pub(super) fn open_told(
 pub(super) fn timed_open(
     path: &std::path::Path,
 ) -> anyhow::Result<(Input, greycard_core::decode::RawMetadata)> {
+    let _decode = crate::export_diagnostics::span("decode", Some(path));
     let started = Instant::now();
     let name = path
         .file_name()

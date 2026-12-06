@@ -2043,6 +2043,54 @@ msgid_plural "Add {n} frames"
 msgstr[0] ""
 msgstr[1] ""
 
+#: crates/greycard-slint/ui/panel/job-export.slint
+msgid "Open output folder"
+msgstr ""
+
+#: crates/greycard-slint/ui/panel/job-export.slint
+msgid "Dismiss"
+msgstr ""
+
+#: crates/greycard-slint/ui/panel/job-export.slint
+msgid "Output folder"
+msgstr ""
+
+#: crates/greycard-slint/ui/panel/job-export.slint
+msgid "Choose…"
+msgstr ""
+
+#: crates/greycard-slint/ui/panel/job-export.slint
+msgid "Job folder"
+msgstr ""
+
+#: crates/greycard-slint/ui/panel/job-export.slint
+msgid "Defer edited previews"
+msgstr ""
+
+#: crates/greycard-slint/ui/panel/job-export.slint
+msgid "Automatic exposure"
+msgstr ""
+
+#: crates/greycard-slint/ui/panel/job-export.slint
+msgid "Player too bright"
+msgstr ""
+
+#: crates/greycard-slint/ui/panel/job-export.slint
+msgid "Exposure varies with uniform"
+msgstr ""
+
+#: crates/greycard-slint/ui/panel/job-export.slint
+msgid "{} photos · JPEG 78"
+msgstr ""
+
+#: crates/greycard-slint/ui/panel/job-export.slint
+msgid "Export job running…"
+msgstr ""
+
+#: crates/greycard-slint/ui/panel/job-export.slint
+msgid "Apply edits and export"
+msgstr ""
+
 #. Settings: the category names on the sheet's left
 #: crates/greycard-slint/ui/panel/keys-sheet.slint
 msgid "Keys"
@@ -8777,4 +8825,188 @@ msgstr ""
 
 #: crates/greycard-ui/src/update.rs
 msgid "the release page is open in the browser: {url}"
+msgstr ""
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Choose output folder"
+msgstr ""
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Could not start or open the export job. {error}"
+msgstr ""
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Job completed with issues"
+msgstr ""
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Job completed successfully"
+msgstr ""
+
+#: crates/greycard-ui/src/job_export.rs
+msgid ". {exported} of {total} photos exported"
+msgstr ""
+
+#: crates/greycard-ui/src/job_export.rs
+msgid ". Photos to check for exposure: {count}"
+msgstr ""
+
+#: crates/greycard-ui/src/job_export.rs
+msgid ". See the log for details."
+msgstr ""
+
+#: crates/greycard-slint/ui/panel/job-export.slint
+msgid "Editing {} photos"
+msgstr ""
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Optimized export worker missing. Build greycard-cli in release mode."
+msgstr ""
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Applying edits and exporting"
+msgstr ""
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Calculating…"
+msgstr ""
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "{done} of {total} photos processed"
+msgstr ""
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Average speed · {rate} photos/s"
+msgstr ""
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Elapsed time · {time}"
+msgstr ""
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Estimated time left · {remaining}"
+msgstr ""
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Photos completed successfully · {count}"
+msgstr ""
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Failed photos · {count}"
+msgstr ""
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Total time · {time}"
+msgstr ""
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Exported with issues · {count}"
+msgstr ""
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Photos not processed · {count}"
+msgstr ""
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Photos to check for exposure · {count}"
+msgstr ""
+
+#: crates/greycard-ui/src/job_export.rs
+msgid "Return to editor"
+msgstr ""
+
+msgid "Export settings"
+msgstr ""
+
+msgid "Export settings…"
+msgstr ""
+
+msgid "Save settings"
+msgstr ""
+
+msgid "Include subfolders"
+msgstr ""
+
+msgid "Group by game code"
+msgstr ""
+
+msgid "Prefix names with capture date and time"
+msgstr ""
+
+msgid "{} photos"
+msgstr ""
+
+msgid "Could not use the watermark. {error}"
+msgstr ""
+
+msgid "Photos without capture date and time · {count}"
+msgstr ""
+
+msgid ". Photos without capture date and time: {count}"
+msgstr ""
+
+msgid "Export diagnostics"
+msgstr ""
+
+msgid "Separate photos for focus review"
+msgstr ""
+
+msgid "Highlight copies · {count}"
+msgstr ""
+
+msgid "Photos to check for focus · {count}"
+msgstr ""
+
+msgid "Photo work"
+msgstr ""
+
+msgid "Resume work"
+msgstr ""
+
+msgid "Start new work"
+msgstr ""
+
+msgid "Bring the edits saved beside these photos into the work folder?"
+msgstr ""
+
+msgid "Continue editing these photos or clear the current work and start over?"
+msgstr ""
+
+msgid "These photos belong to a different work. Starting it clears the current work’s saved edits."
+msgstr ""
+
+msgid "Opening canceled"
+msgstr ""
+
+msgid "Could not open photo work: {err}"
+msgstr ""
+
+msgid "Finish the export before changing work."
+msgstr ""
+
+msgid "into the current work folder"
+msgstr ""
+
+msgid "Cancel export"
+msgstr ""
+
+msgid "Confirm cancellation"
+msgstr ""
+
+msgid "Keep exporting"
+msgstr ""
+
+msgid "Cancel this export? Photos already exported will be kept."
+msgstr ""
+
+msgid "Waiting for the current work to finish…"
+msgstr ""
+
+msgid "Canceling export…"
+msgstr ""
+
+msgid "Could not cancel the export: {error}"
+msgstr ""
+
+msgid "Export canceled"
 msgstr ""

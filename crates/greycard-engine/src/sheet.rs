@@ -150,6 +150,8 @@ impl Sheet {
             // Not the sheet's: the settings', laid on by whoever runs
             // the export.
             rights: export::Rights::default(),
+            // A file someone looks at, never what a model reads.
+            model_input: false,
         }
     }
 

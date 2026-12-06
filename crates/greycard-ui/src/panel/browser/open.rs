@@ -291,7 +291,15 @@ pub(crate) fn open_loaded(
 /// from the rendering setup when the list was in before it, else when
 /// the list lands.
 pub(crate) fn open_at_start(state: &Rc<Shared>, app: &App, row: usize) {
+    let resume = state.borrow_mut().launch.export_resume.take();
+    let row = resume
+        .as_ref()
+        .and_then(|resume| resume.active_row(&state.borrow()))
+        .unwrap_or(row);
     app.invoke_select(row as i32);
+    if let Some(resume) = resume {
+        resume.restore_selection(&mut state.borrow_mut(), app);
+    }
     let (also, rows) = {
         let mut st = state.borrow_mut();
         (

@@ -795,6 +795,58 @@ fn one_base_one_raster_and_another_base_none_of_it() {
     crate::testing::remove_dir_retry(&dir);
 }
 
+#[test]
+fn signed_lens_zero_reuses_the_existing_mask() {
+    use crate::mask_base::{Size, print};
+
+    let dir = crate::testing::scratch_dir("mask-cache-lens-zero");
+    let file = dir.join("frame.jpg");
+    let shape = Shape::Sky { picks: Vec::new() };
+    let frame = (3000, 2000);
+    let width = raster_width(&shape, frame);
+    let height = raster_height(width, frame.1 as f32 / frame.0 as f32);
+    let mut edit = Edit::for_picture();
+    let zero = print(Some(&file), &edit, 0, Size::Full);
+    edit.lens.manual = -0.0;
+    assert_eq!(print(Some(&file), &edit, 0, Size::Full), zero);
+
+    let legacy = Print::test(zero.legacy_zero_hash.unwrap());
+    assert_ne!(legacy.hash, zero.hash);
+    let mut ai = Ai::for_test_on_disk(Store::at(dir.join("models")));
+    let old = ai.cached_path_of(&file, &shape, 0, legacy).unwrap();
+    write_raster(&old, height, &vec![9; width * height]);
+    let canonical = ai.cached_path_of(&file, &shape, 0, zero).unwrap();
+    assert!(!canonical.exists());
+    assert!(matches!(
+        ai.raster_ready(&file, &shape, 0, Some(frame), zero),
+        Ready::Cached
+    ));
+    assert_eq!(
+        ai.cached_raster(&file, &shape, 0, (3000, 2000), zero)
+            .unwrap()
+            .data()[0],
+        9
+    );
+    let base = Base {
+        stamp: 1,
+        print: zero,
+    };
+    assert_eq!(
+        ai.raster_cached(frame, base, 0, (1, 0), &shape, None)
+            .unwrap()
+            .raster
+            .data()[0],
+        9
+    );
+    edit.lens.manual = -0.05;
+    let moved = print(Some(&file), &edit, 0, Size::Full);
+    assert!(
+        ai.cached_raster(&file, &shape, 0, (3000, 2000), moved)
+            .is_none()
+    );
+    crate::testing::remove_dir_retry(&dir);
+}
+
 /// A Sky on a frame past the raster rule (`brush::raster_width`) is
 /// kept in a slot of its own, the wide raster's; a Sky on a frame
 /// under it, and every other shape on any frame, keeps the slot it

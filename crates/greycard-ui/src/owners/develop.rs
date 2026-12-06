@@ -92,6 +92,7 @@ pub(crate) struct Develop {
     pub(crate) debounce: slint::Timer,
     /// Holds a sidecar write back until the sliders rest.
     pub(crate) save_timer: slint::Timer,
+    pub(crate) batch_edit: Option<crate::panel::batch_edit::Selection>,
     /// The image the viewport shows, in pixels, for fit and zoom.
     pub(crate) image_size: (u32, u32),
     /// The size each of the last few files opened develops at before

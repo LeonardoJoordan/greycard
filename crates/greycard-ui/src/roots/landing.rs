@@ -16,8 +16,16 @@ use crate::{App, Shared, rows, tr};
 /// A read done, on the window's thread: what it saw of the roots and
 /// the folders kept, and the list opened or merged. Nothing here asks
 /// the disk.
-pub(super) fn land(state: &Rc<Shared>, app: &App, worker: &Rc<Worker>, found: Found) {
+pub(super) fn land(state: &Rc<Shared>, app: &App, worker: &Rc<Worker>, mut found: Found) {
+    if found.work.is_some() && state.borrow().views.view_generation != found.generation {
+        return;
+    }
+    if let Some(work) = found.work.take() {
+        super::workspace::land(state, app, worker, found, work);
+        return;
+    }
     let Found {
+        work: _,
         purpose,
         generation,
         token,
@@ -164,7 +172,12 @@ pub(super) fn land(state: &Rc<Shared>, app: &App, worker: &Rc<Worker>, found: Fo
         }
     }
     match purpose {
-        Purpose::Open { view, asked, .. } => {
+        Purpose::Open {
+            view,
+            asked,
+            recursive_folder,
+            ..
+        } => {
             // A later list owns `loading`, and clears it itself.
             if state.borrow().views.view_generation != generation {
                 return;
@@ -209,6 +222,7 @@ pub(super) fn land(state: &Rc<Shared>, app: &App, worker: &Rc<Worker>, found: Fo
                 // written is that view's question, not the new one's.
                 crate::panel::browser::save_leaving(&mut st, app);
                 st.views.view = view;
+                st.views.library.recursive_folder = recursive_folder;
                 loading_done(&mut st.views.library, app);
             }
             open_loaded(state, app, worker, files, held, rows.is_some(), select);

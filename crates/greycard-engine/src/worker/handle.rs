@@ -86,6 +86,9 @@ impl Worker {
                         Ok(kept) => Ok(kept),
                         // The worker makes the masks, behind everything
                         // else, and the frame is asked for again after.
+                        Err(crate::reduced::Why::AskMasks(_)) if edited.develops_deferred() => {
+                            Ok(false)
+                        }
                         Err(crate::reduced::Why::AskMasks(which)) => {
                             tracing::info!(
                                 "the edit's pictures of {}: {} not in the mask cache; the worker is asked",
@@ -170,6 +173,16 @@ impl Worker {
     /// edited, and the culling loupe looks their pictures up.
     pub fn edited(&self) -> Arc<crate::edited_pictures::Edited> {
         self.edited.clone()
+    }
+
+    pub fn defer_background_develops(&self, on: bool) {
+        self.edited.defer_develops(on);
+        let (lock, wake) = &*self.queue;
+        let mut queue = lock.lock().expect("worker queue");
+        if on {
+            queue.masks_for.clear();
+        }
+        wake.notify_one();
     }
 
     /// The frame open in the editor, or none: culling, the grid, or no

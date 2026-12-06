@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use crate::marked;
 
 /// What the browser lists.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum View {
     /// A folder, or files the desktop asked to open.
     #[default]

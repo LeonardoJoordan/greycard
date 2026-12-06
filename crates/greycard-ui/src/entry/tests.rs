@@ -781,7 +781,11 @@ fn wheel_to_foot(app: &App) {
         .next()
         .unwrap();
     let (at, size) = (view.absolute_position(), view.size());
-    let position = slint::LogicalPosition::new(at.x + 40.0, at.y + size.height - 40.0);
+    // Use the scroll bar's band so a focused slider cannot consume
+    // the wheel after a change in the view's height.
+    let band = app.global::<crate::ScrollBars>().get_band();
+    let position =
+        slint::LogicalPosition::new(at.x + size.width - band / 2.0, at.y + size.height / 2.0);
     let mut last = f32::NAN;
     for _ in 0..200 {
         app.window().dispatch_event(WindowEvent::PointerScrolled {
@@ -822,7 +826,7 @@ fn period_keeps_the_keys_down_to_the_vignettes_amount() {
     // found and focused in a tall window, which then gets short.
     let app = crate::testing::window(3);
     app.window()
-        .set_size(slint::LogicalSize::new(1500.0, 950.0));
+        .set_size(slint::LogicalSize::new(1500.0, 1100.0));
     let (_state, _worker) = crate::testing::state_for(&app, crate::testing::folder(3));
     app.invoke_select(0);
     frames(60);

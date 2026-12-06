@@ -45,9 +45,13 @@ mod dehaze;
 mod demosaic;
 mod lens;
 mod local_contrast;
+mod mask_refine;
 mod plumbing;
+mod preview_resize;
 mod sharpen;
 
+pub use mask_refine::MaskRefiner;
+pub use preview_resize::PreviewResizer;
 pub use sharpen::{BACKGROUND_BUDGET, Batching, SUBMIT_BUDGET, SharpenWatch};
 
 #[derive(Debug, thiserror::Error)]

@@ -1,0 +1,142 @@
+import { LineEdit } from "std-widgets.slint";
+import { PanelButton, Toggle, Typing } from "../controls.slint";
+import { Theme } from "../theme.slint";
+
+export component JobExport inherits Rectangle {
+    in-out property <string> output-folder;
+    in-out property <string> folder-name;
+    in property <string> format-summary;
+    in property <string> destination;
+    in property <int> frame-count;
+    in property <bool> interactive;
+    in property <bool> enabled;
+    in property <bool> running;
+    in-out property <bool> defer-previews;
+    in property <string> result;
+    in property <bool> result-failed;
+    in property <bool> result-folder;
+    in property <bool> has-diagnostics;
+    callback choose-folder();
+    callback settings();
+    callback start();
+    callback preview-mode(bool);
+    callback dismiss-result();
+    callback show-output();
+    callback diagnostics();
+
+    background: Theme.surface;
+    vertical-stretch: 0;
+    Rectangle { height: 1px; width: 100%; background: Theme.border; }
+
+    VerticalLayout {
+        padding: Theme.space-2;
+        spacing: Theme.space-1;
+
+        if root.result != "": Text {
+            text: root.result;
+            wrap: word-wrap;
+            color: root.result-failed ? Theme.warn-yellow : Theme.text;
+        }
+        if root.result != "": HorizontalLayout {
+            spacing: Theme.space-2;
+            if root.result-folder: PanelButton {
+                text: @tr("Open output folder");
+                enabled: root.interactive;
+                clicked => { root.show-output(); }
+            }
+            PanelButton {
+                text: @tr("Dismiss");
+                enabled: root.interactive;
+                clicked => { root.dismiss-result(); }
+            }
+        }
+        HorizontalLayout {
+            spacing: Theme.space-2;
+            Text {
+                text: @tr("Output folder");
+                vertical-alignment: center;
+                color: Theme.text;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            PanelButton {
+                text: @tr("Choose…");
+                enabled: root.interactive && !root.running;
+                clicked => { root.choose-folder(); }
+            }
+        }
+        HorizontalLayout {
+            spacing: Theme.space-2;
+            Text {
+                text: @tr("Job folder");
+                vertical-alignment: center;
+                color: Theme.text;
+            }
+            job-folder-field := LineEdit {
+                accessible-label: @tr("Job folder");
+                horizontal-stretch: 1;
+                text <=> root.folder-name;
+                enabled: root.interactive && !root.running;
+                changed has-focus => { Typing.box-focus(self.has-focus); }
+            }
+        }
+        Text {
+            text: root.destination != "" ? root.destination : root.output-folder;
+            visible: self.text != "";
+            min-width: 0px;
+            overflow: elide;
+            color: Theme.text-secondary;
+            font-size: Theme.font-sm;
+        }
+        if root.frame-count > 1: Text {
+            text: @tr("Editing {} photos", root.frame-count);
+            color: Theme.accent;
+            font-size: Theme.font-sm;
+        }
+        HorizontalLayout {
+            spacing: Theme.space-2;
+            PanelButton {
+                text: @tr("Export settings…");
+                enabled: root.interactive && !root.running;
+                clicked => { root.settings(); }
+            }
+            Text {
+                text: root.format-summary;
+                vertical-alignment: center;
+                color: Theme.text-secondary;
+                font-size: Theme.font-sm;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+        }
+        HorizontalLayout {
+            spacing: Theme.space-2;
+            Toggle {
+                label: @tr("Defer edited previews");
+                horizontal-stretch: 1;
+                enabled: root.interactive;
+                checked <=> root.defer-previews;
+                toggled => { root.preview-mode(root.defer-previews); }
+            }
+            Text {
+                text: @tr("{} photos", root.frame-count);
+                vertical-alignment: center;
+                color: Theme.text-secondary;
+                font-size: Theme.font-sm;
+            }
+        }
+        job-export-button := PanelButton {
+            primary: true;
+            text: root.running ? @tr("Export job running…") : @tr("Apply edits and export");
+            enabled: root.interactive && root.enabled && !root.running && root.destination != "" && root.frame-count > 0;
+            clicked => { root.start(); }
+        }
+        if root.has-diagnostics: HorizontalLayout {
+            Rectangle { horizontal-stretch: 1; }
+            PanelButton {
+                text: @tr("Export diagnostics");
+                enabled: root.interactive;
+                clicked => { root.diagnostics(); }
+            }
+        }
+    }
+}

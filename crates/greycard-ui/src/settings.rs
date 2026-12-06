@@ -31,6 +31,10 @@ pub struct Settings {
     /// preset that names a subfolder never asks, and one that asks
     /// opens where the last export went. Empty for none.
     pub export_last_folder: String,
+    /// Parent folder last chosen in the export job panel.
+    pub job_output_folder: String,
+    /// Choices saved by the job's export settings sheet.
+    pub job_export: greycard_engine::export_job::Options,
     /// Whether an export has gone out from the sheet, in this run or
     /// an earlier one: Ctrl+E then sends the selection as the sheet
     /// stands, with no sheet, and before it opens the sheet. Written
@@ -793,6 +797,8 @@ impl Default for Settings {
         Self {
             shared: Shared::default(),
             export_last_folder: String::new(),
+            job_output_folder: String::new(),
+            job_export: Default::default(),
             exported: false,
             edit_in: Vec::new(),
             scope: crate::scope::Scope::default().name().into(),
@@ -1446,6 +1452,8 @@ mod tests {
             preset_favorites: vec!["warm.gcp".into(), "Film/portra.gcp".into()],
             preset_folds: vec!["group:Film".into()],
             export_last_folder: "/home/x/Pictures/out".into(),
+            job_output_folder: "/home/x/Pictures/deliveries".into(),
+            job_export: Default::default(),
             exported: true,
             edit_in: vec![
                 "/Applications/Photoshop.app".into(),

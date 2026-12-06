@@ -292,6 +292,7 @@ pub(crate) fn schedule_save(st: &mut State, app_weak: slint::Weak<App>) {
         if refused_waiting(st, &app) {
             return;
         }
+        super::batch_edit::remember(st, &app);
         crate::panel::reset::show_panel_resettable(st, &app);
         crate::panel::color::keep_wheel(st, &app);
     }
@@ -371,7 +372,7 @@ pub(crate) fn record_panel(st: &mut State, app: &App) -> bool {
         return false;
     }
     let edit = read_edit(app, &st.develop.edit, st.develop.target);
-    panel_state(st, edit).is_some_and(|edit| st.line_mut(c).is_some_and(|mut l| l.record(edit)))
+    panel_state(st, edit).is_some_and(|edit| record_edited(st, c, edit))
 }
 
 /// Record `edit` as the current file's, and write its sidecar if that
@@ -404,13 +405,40 @@ pub(crate) fn save_edit(st: &mut State, edit: Edit) -> bool {
     if !crate::rows::panel_is_frames(st, c) {
         return st.line(c).is_some_and(|l| *l.current() != edit);
     }
-    if !st.line_mut(c).is_some_and(|mut l| l.record(edit)) {
+    if !record_edited(st, c, edit) {
         return false;
     }
     if crate::sidecars::writable(st, c) {
         crate::sidecars::save_sidecar(st, c);
     }
     false
+}
+
+pub(crate) fn record_edited(st: &mut State, c: usize, edit: Edit) -> bool {
+    let batch = st
+        .develop
+        .batch_edit
+        .take()
+        .filter(|selection| selection.has_targets());
+    let before = batch.as_ref().and_then(|_| st.line(c)?.ready().cloned());
+    let copy = before.as_ref().map(|_| edit.clone());
+    if batch.is_none() {
+        return st.line_mut(c).is_some_and(|mut line| line.record(edit));
+    }
+    let order = greycard_edit::Order::act();
+    let recorded = greycard_edit::Order::during(order, || {
+        st.line_mut(c).is_some_and(|mut line| line.record(edit))
+    });
+    if recorded && let (Some(selection), Some(before), Some(after)) = (batch, before, copy) {
+        super::batch_edit::apply(st, c, selection, &before, &after, order);
+    }
+    recorded
+}
+
+/// Save an immediate panel action, such as adding a duplicate mask.
+pub(crate) fn save_user_edit(st: &mut State, app: &App, edit: Edit) {
+    super::batch_edit::remember(st, app);
+    save_edit(st, edit);
 }
 
 /// Put the repair sources the engine chose into `st.edit` and into

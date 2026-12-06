@@ -3177,20 +3177,9 @@ fn the_folded_adjustments_list_names_the_chosen_row() {
     );
 }
 
-/// Where the bottom of the panel's footer (Fit and Export) is: its
-/// Fit button's top.
-fn footer_y(app: &App) -> f32 {
-    placed_id(app, "App::fit-button")
-        .last()
-        .expect("the footer")
-        .0
-        .y
-}
-
 /// In a short window, or under a tall scope, the list gives up
-/// rows before the panel gives up room: with ten masks, the footer
-/// is where it is on Develop, not pushed down under the strip,
-/// whichever scope is over the panel.
+/// rows before the panel gives up room: with ten masks the Fit and
+/// Export row stays at the bottom of the sidebar.
 #[test]
 fn a_short_panel_keeps_its_footer_with_a_long_list() {
     let app = window(1);
@@ -3205,18 +3194,16 @@ fn a_short_panel_keeps_its_footer_with_a_long_list() {
         for height in [650.0, 700.0, 800.0, 900.0] {
             app.window()
                 .set_size(slint::LogicalSize::new(1500.0, height));
-            app.set_panel_tab("Develop".into());
-            settle_layout(&app);
-            let develop = footer_y(&app);
-            app.set_panel_tab("Masks".into());
             settle_layout(&app);
             let rows = shown(&app);
             // The vectorscope is as tall as the panel is wide:
             // under it, below about 780 px, even one row and New
             // mask are more than the panel has.
             if scope != "Vector" || height >= 800.0 {
+                let (at, size) = crate::testing::by_id(&app, "App::panel-foot");
+                let window = app.window().size().to_logical(app.window().scale_factor());
                 assert!(
-                    (footer_y(&app) - develop).abs() < 0.5,
+                    (at.y + size.height - window.height).abs() < 0.5,
                     "{scope} at {height}: the footer stays put"
                 );
             }

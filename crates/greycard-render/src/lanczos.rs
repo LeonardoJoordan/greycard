@@ -64,7 +64,7 @@ fn lanczos3(x: f32) -> f32 {
 /// For each of `to` output positions along an axis of `from` source
 /// pixels: the first source pixel it reads and the weights of it and
 /// those after it, summing to one.
-fn taps(from: usize, to: usize) -> Vec<(usize, Vec<f32>)> {
+pub fn taps(from: usize, to: usize) -> Vec<(usize, Vec<f32>)> {
     let ratio = from as f32 / to as f32;
     let sratio = if ratio < 1.0 { 1.0 } else { ratio };
     let reach = SUPPORT * sratio;

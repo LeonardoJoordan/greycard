@@ -46,6 +46,9 @@ pub(crate) fn main() -> Result<std::process::ExitCode> {
     // end, first of all: before any thread, the claim, or the log.
     let waited = crate::gpu_lost::wait_for_the_last_run();
     let cli = Cli::parse();
+    if let Some(job) = cli.supervise_export_job.as_deref() {
+        return crate::job_export::supervise(job, cli.cpu_ops);
+    }
     // A launch with a path alone, or with nothing, hands it to the
     // editor this user has running, and ends. Before the log starts,
     // which would move the running editor's file up a place.
@@ -93,6 +96,10 @@ pub(crate) fn main() -> Result<std::process::ExitCode> {
         tracing::warn!("{why}");
     }
     greycard_ai::Store::sweep_user_in_background();
+    if let Some(job) = cli.run_export_job.as_deref() {
+        let code = greycard_engine::export_job::run(job, || crate::headless::lent(cli.cpu_ops))?;
+        crate::headless::leave(code);
+    }
     let instance = claimed.and_then(said);
     // `--match-compare` measures the camera match and writes a report;
     // no window, no device.
@@ -174,6 +181,10 @@ pub(crate) fn main() -> Result<std::process::ExitCode> {
         None => tracing::warn!("settings: no configuration directory; nothing is remembered"),
     }
     let last_file = last_file(&remembered);
+    let export_resume = cli
+        .resume_export_job
+        .as_deref()
+        .and_then(crate::job_export::BrowserResume::load);
 
     // The library index, on a thread of its own once the window is up:
     // the folder open is indexed there, so the first frame never waits
@@ -208,8 +219,25 @@ pub(crate) fn main() -> Result<std::process::ExitCode> {
         Vec<PathBuf>,
         crate::roots::Select,
         Option<crate::roots::View>,
-    ) = match &cli.path {
-        Some(path) => {
+    ) = match (&export_resume, &cli.path) {
+        (Some(resume), _) => {
+            let view = (library_path.is_some()
+                && resume.view.lists_rows()
+                && resume.view != crate::roots::View::Queue)
+                .then(|| resume.view.clone());
+            let files = resume
+                .files
+                .iter()
+                .filter(|path| path.is_file())
+                .cloned()
+                .collect();
+            (
+                files,
+                crate::roots::Select::Last(resume.active_file()),
+                view,
+            )
+        }
+        (None, Some(path)) => {
             let files = files::list_files(path, remembered.shared.jpegs_apart)?;
             anyhow::ensure!(!files.is_empty(), "no RAW files at {}", path.display());
             let select = if path.is_dir() {
@@ -222,12 +250,12 @@ pub(crate) fn main() -> Result<std::process::ExitCode> {
         // The all-roots view asked for, and no path: the view is what
         // opens, and nothing of the last file's folder is read or
         // developed first.
-        None if cli.all_roots || !cli.roots.is_empty() => {
+        (None, None) if cli.all_roots || !cli.roots.is_empty() => {
             (Vec::new(), crate::roots::Select::Row(0), None)
         }
         // The folder the Settings sheet names to start in while it is
         // there with frames in it, else the last file's.
-        None => {
+        (None, None) => {
             let none = greycard_library::Roots::default();
             let roots = roots_kept
                 .as_ref()
@@ -606,12 +634,14 @@ pub(crate) fn main() -> Result<std::process::ExitCode> {
         || cli.ask_rejects
         || cli.move_rejects;
     let file_named = cli.path.as_ref().is_some_and(|p| p.is_file());
-    app.set_grid_open(settings::opens_on_library(
-        cli.grid,
-        &remembered.start_view,
-        file_named,
-        flags_own,
-    ));
+    app.set_grid_open(
+        export_resume
+            .as_ref()
+            .map(|resume| resume.grid)
+            .unwrap_or_else(|| {
+                settings::opens_on_library(cli.grid, &remembered.start_view, file_named, flags_own)
+            }),
+    );
     // `--hide-panels` puts all three away for this run, whatever the
     // last one left.
     app.set_left_hidden(cli.hide_panels || remembered.hide_left);
@@ -628,7 +658,19 @@ pub(crate) fn main() -> Result<std::process::ExitCode> {
     if let Some(store) = &preset_store {
         store.seed();
     }
-    let placement = if cli.sidecar_folder || remembered.shared.sidecars_in_folder {
+    let workspace_root =
+        if !scripted_start(&cli) && !cli.no_sidecars && !cli.sidecar_folder && !cli.xmp_sidecars {
+            greycard_edit::workspace::root()
+        } else {
+            None
+        };
+    let placement = if let Some(root) = workspace_root {
+        let existing = greycard_edit::workspace::Work::load(&root)?;
+        greycard_edit::workspace::activate(Some(
+            existing.map_or_else(|| root.join("unstarted"), |work| work.path(&root)),
+        ));
+        greycard_edit::Placement::Workspace
+    } else if cli.sidecar_folder || remembered.shared.sidecars_in_folder {
         greycard_edit::Placement::Folder
     } else {
         greycard_edit::Placement::Beside
@@ -676,7 +718,8 @@ pub(crate) fn main() -> Result<std::process::ExitCode> {
     }
     let state = Rc::new(Shared::new({
         let write_sidecars = !cli.no_sidecars;
-        let xmp_sidecars = cli.xmp_sidecars || remembered.shared.xmp_sidecars;
+        let xmp_sidecars = placement != greycard_edit::Placement::Workspace
+            && (cli.xmp_sidecars || remembered.shared.xmp_sidecars);
         let cull_move_on = remembered.cull_move_on;
         let (loupe_cull, show_developed) = (remembered.loupe_cull, remembered.cull_developed);
         let jpegs_apart = remembered.shared.jpegs_apart;
@@ -767,6 +810,7 @@ pub(crate) fn main() -> Result<std::process::ExitCode> {
         st.launch.cull_key_at_start = cull_key_at_start;
         st.launch.ask_rejects = ask_rejects;
         st.launch.also_at_start = also_at_start;
+        st.launch.export_resume = export_resume;
         st.launch.move_rejects = move_rejects;
         st.launch.cull_at_start = cull_at_start;
         st.launch.awaiting_index = awaiting_index;
@@ -788,6 +832,7 @@ pub(crate) fn main() -> Result<std::process::ExitCode> {
         st.sheets.lenses_declined = lenses_declined;
         st.sheets.models.asked = models_asked;
         st.work.export_presets = export_presets;
+        app.set_job_output_folder(remembered.job_output_folder.as_str().into());
         st.work.export_last_folder = export_last_folder;
         let apps = remembered.edit_in.iter().map(PathBuf::from).collect();
         crate::panel::edit_in::set_apps(&app, &mut st.work.edit_in, apps);
@@ -852,6 +897,9 @@ pub(crate) fn main() -> Result<std::process::ExitCode> {
     }
     // The settings sheet's two, as this run has them: the flags'
     // over the file's.
+    if placement == greycard_edit::Placement::Workspace {
+        app.set_photo_work_location(crate::roots::workspace::location().into());
+    }
     app.set_sidecar_placement(
         crate::panel::prefs::placement_name(state.borrow().window.placement).into(),
     );
@@ -975,7 +1023,12 @@ pub(crate) fn main() -> Result<std::process::ExitCode> {
         } else if let Some(view) = start_view {
             st.views.library.wanted = Some(view);
             st.views.library.awaiting = st.window.batch;
-            st.launch.last_folder = last_file
+            st.launch.last_folder = st
+                .launch
+                .export_resume
+                .as_ref()
+                .and_then(crate::job_export::BrowserResume::active_file)
+                .or(last_file.clone())
                 .as_deref()
                 .and_then(Path::parent)
                 .map(Path::to_path_buf);
@@ -1802,7 +1855,11 @@ pub(crate) fn main() -> Result<std::process::ExitCode> {
     // its frame opened from the rendering setup when the list is in
     // before it, so the first develop takes the same path as the rest
     // of the session.
-    if !files.is_empty() {
+    let awaiting_export_view = {
+        let st = state.borrow();
+        st.launch.export_resume.is_some() && st.views.library.wanted.is_some()
+    };
+    if !files.is_empty() && !awaiting_export_view {
         let app_weak = app.as_weak();
         slint::Timer::single_shot(std::time::Duration::ZERO, move || {
             let (Some(app), Some(state), Some(worker)) = (
@@ -1878,6 +1935,8 @@ pub(crate) fn main() -> Result<std::process::ExitCode> {
     // error is the run's at the end.
     // A panic of Slint's drawing on a lost device ends the loop as a
     // quit would, so the saves below and the start again still come.
+    let _job_results =
+        (!state.borrow().window.batch).then(|| crate::job_export::watch_results(&app));
     let ran = match crate::gpu_lost::survive(|| app.run(), Ok(())) {
         // The surface's error on the lost device is the loss's, said.
         Err(e) if crate::gpu_lost::lost() => {
@@ -2013,7 +2072,7 @@ pub(crate) fn main() -> Result<std::process::ExitCode> {
 /// is not there is not handed over: this launch goes on and says so.
 fn claim(cli: &Cli) -> Option<instance::Claimed> {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    if !instance::plain_launch(&args) {
+    if cli.resume_export_job.is_none() && !instance::plain_launch(&args) {
         return None;
     }
     let paths = instance::absolute(cli.path.as_deref())?;
@@ -2577,6 +2636,8 @@ fn merged(
         hide_right,
         hide_strip,
         export_last_folder: _,
+        job_output_folder,
+        job_export,
         scope: _,
         curve_mode: _,
         warn_shadows: _,
@@ -2619,6 +2680,8 @@ fn merged(
     settings.shared.copyright = copyright;
     settings.one_section = one_section;
     settings.exported = exported;
+    settings.job_output_folder = job_output_folder;
+    settings.job_export = job_export;
     settings.edit_in = edit_in;
     settings.cull_move_on = cull_move_on;
     settings.loupe_cull = loupe_cull;
@@ -2864,6 +2927,8 @@ pub(crate) fn remember(app: &App) -> settings::Settings {
         },
         // Kept by the caller: written when a chooser answers.
         export_last_folder: String::new(),
+        job_output_folder: String::new(),
+        job_export: Default::default(),
         // Written as the first export starts; the caller keeps the file's.
         exported: false,
         // Written as an app is added or taken off; the caller keeps the

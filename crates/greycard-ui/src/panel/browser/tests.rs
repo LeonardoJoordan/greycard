@@ -1178,10 +1178,9 @@ fn a_portraits_cell_shows_its_name_whole_and_a_landscapes_is_its_picture() {
 #[test]
 fn five_thousand_frames_make_cells_for_the_screen_alone() {
     let (app, state, _files) = five_thousand();
-    // The strip, 1500 wide over square pictures, the floor's 96 a
-    // cell and 8 between: fourteen and a part on screen, and cells for a part
-    // more and the margin either side.
-    assert_eq!(cells_on_screen(&app, "Filmstrip::cell"), 15);
+    // The strip ends at the 334 px panel. Square cells have 96 px
+    // pictures and 8 px of spacing, so twelve at most are on screen.
+    assert_eq!(cells_on_screen(&app, "Filmstrip::cell"), 12);
     let strip = app.get_strip_cells().row_count();
     assert!(strip <= 17 + 2 * cells::STRIP_MARGIN, "{strip}");
     assert_eq!(app.get_cells_made() as usize, strip, "the grid is closed");

@@ -56,6 +56,37 @@ pub fn list_files(path: &Path, apart: bool) -> Result<Vec<PathBuf>> {
     Ok(list(path, apart)?.frames)
 }
 
+/// Open a folder and its visible subfolders without following directory links.
+pub fn list_recursive(path: &Path, apart: bool) -> Result<crate::pairs::Paired> {
+    let mut entries = std::fs::read_dir(path)?;
+    let mut pending = Vec::new();
+    let mut files = Vec::new();
+    loop {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if greycard_core::decode::is_hidden(&path) {
+                continue;
+            }
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => pending.push(path),
+                _ if crate::is_indexed_path(&path) && path.is_file() => files.push(path),
+                _ => {}
+            }
+        }
+        let next = std::iter::from_fn(|| pending.pop()).find_map(|dir| {
+            std::fs::read_dir(&dir)
+                .map_err(|err| log::warn!("cannot list {}: {err}", dir.display()))
+                .ok()
+        });
+        match next {
+            Some(next) => entries = next,
+            None => break,
+        }
+    }
+    files.sort();
+    Ok(crate::pairs::pair(files, apart))
+}
+
 /// What `path` names, as the editor opens it: a folder's frames, or
 /// the one file asked for, each raw with the camera's JPEGs beside it
 /// (`pairs`). Unless `apart`, a JPEG beside its raw
@@ -139,6 +170,30 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dunce::canonicalize(&dir).unwrap()
+    }
+
+    #[test]
+    fn opening_subfolders_keeps_pairing_local_and_skips_hidden_directories() {
+        let dir = scratch_dir("list-recursive");
+        for folder in ["A01", "B01/day", ".greycard"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        for file in [
+            "001.jpg",
+            "A01/001.nef",
+            "A01/001.jpg",
+            "B01/day/001.jpg",
+            ".greycard/ignored.jpg",
+        ] {
+            std::fs::write(dir.join(file), b"frame").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&dir, dir.join("A01/loop")).unwrap();
+        let visible = ["001.jpg", "A01/001.nef", "B01/day/001.jpg"].map(|file| dir.join(file));
+        assert_eq!(list_recursive(&dir, false).unwrap().frames, visible);
+        assert_eq!(list_recursive(&dir, true).unwrap().frames.len(), 4);
+        assert_eq!(list_files(&dir, false).unwrap(), [dir.join("001.jpg")]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

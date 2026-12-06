@@ -114,11 +114,14 @@ impl Look {
             }
             source => source,
         };
-        let from_disk_list = matches!(source, Source::Folder(_) | Source::Files(_));
+        let from_disk_list = matches!(source, Source::Folder { .. } | Source::Files(_));
         let files = match source {
             // Listed as rows or files above; nothing comes this way.
             Source::Collection { .. } | Source::Queue { .. } => None,
-            Source::Folder(dir) => {
+            Source::Folder {
+                path: dir,
+                recursive,
+            } => {
                 // Looked at first, with the roots' wait: a folder on a
                 // share that has gone away does not answer at all, and
                 // nothing after this would come back. Said, and the
@@ -133,7 +136,19 @@ impl Look {
                     Some(_) => {
                         let key = greycard_library::key_folder(&dir);
                         canonical.push((dir.clone(), key));
-                        list_folder(&dir, self.apart, &mut said).map(|listed| {
+                        list_folder(&dir, self.apart, recursive, &mut said).map(|listed| {
+                            if recursive {
+                                let mut seen = HashSet::from([dir.as_path()]);
+                                for parent in listed.frames.iter().filter_map(|file| file.parent())
+                                {
+                                    if seen.insert(parent) {
+                                        canonical.push((
+                                            parent.to_path_buf(),
+                                            greycard_library::key_folder(parent),
+                                        ));
+                                    }
+                                }
+                            }
                             companions = listed.companions;
                             listed.frames
                         })
@@ -316,6 +331,20 @@ impl Look {
         if let (true, Some(order), Some(files)) = (from_disk_list, self.order, files.as_mut()) {
             sort_files(files, order, rows.as_ref());
         }
+        let work = if self.sidecars == Some(greycard_edit::Placement::Workspace)
+            && matches!(&self.purpose, Purpose::Open { view, .. } if *view != super::View::Queue)
+        {
+            files
+                .as_deref()
+                .filter(|files| !files.is_empty())
+                .map(super::workspace::Opening::read)
+        } else {
+            None
+        };
+        if self.sidecars == Some(greycard_edit::Placement::Workspace) {
+            // An index row can describe the last work or a portable sidecar.
+            rows = None;
+        }
         let fresh: Vec<PathBuf> = files
             .iter()
             .flatten()
@@ -387,6 +416,7 @@ impl Look {
             self.roots.len()
         );
         Found {
+            work,
             purpose: self.purpose,
             generation: self.generation,
             token: self.token,
@@ -440,9 +470,15 @@ pub(crate) fn sort_files(
 fn list_folder(
     dir: &Path,
     apart: bool,
+    recursive: bool,
     said: &mut Option<String>,
 ) -> Option<greycard_library::pairs::Paired> {
-    match files::list(dir, apart) {
+    let listed = if recursive {
+        greycard_library::files::list_recursive(dir, apart)
+    } else {
+        files::list(dir, apart)
+    };
+    match listed {
         Ok(listed) if listed.frames.is_empty() => {
             *said = Some(tr!("no pictures in {}", dir.display()));
             None

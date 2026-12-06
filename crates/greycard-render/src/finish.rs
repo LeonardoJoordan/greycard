@@ -1004,7 +1004,7 @@ pub fn finish_pixel_display(
     }
     let tint = Tint::from_vector(tint);
     t.contrast = t.contrast.max(MIN_CONTRAST);
-    let gain = 2f32.powf(exposure);
+    let gain = exposure_gain(exposure);
     let mut c = px.map(|v| v * gain);
     // The black and white is the picture's, not a local's: a mask
     // carries a look, and half a mono picture is not one.
@@ -1044,14 +1044,24 @@ pub fn finish_pixel_display(
     if profile.is_some() {
         c = crate::gamut::into_working(c);
     }
-    c = [0, 1, 2].map(|k| {
-        let x = encode(c[k].clamp(0.0, 1.0));
-        let mut x2 = x;
-        for (b, w) in locals {
-            x2 += w * (lookup(&b.curves, k, x) - x);
-        }
-        decode(lookup(&global.curves, k, x2.clamp(0.0, 1.0)))
-    });
+    // The point curves, in the encoding their tables are read in; where
+    // every table at this pixel is the diagonal (`CurveLut::identity`),
+    // the clamp alone, which is what the round trip through the
+    // encoding and the tables gives back to within the tables'
+    // tolerance and the encoding's rounding: six powers a pixel saved
+    // on a picture whose curves are left straight.
+    c = if global.curves.identity && locals.iter().all(|(b, _)| b.curves.identity) {
+        c.map(|v| v.clamp(0.0, 1.0))
+    } else {
+        [0, 1, 2].map(|k| {
+            let x = encode(c[k].clamp(0.0, 1.0));
+            let mut x2 = x;
+            for (b, w) in locals {
+                x2 += w * (lookup(&b.curves, k, x) - x);
+            }
+            decode(lookup(&global.curves, k, x2.clamp(0.0, 1.0)))
+        })
+    };
     if shaded {
         c = shade_by(c, |l| {
             let mut shift = color_shift(&global.curves, l);
@@ -1180,6 +1190,26 @@ pub fn gamut_params(source: Source) -> crate::gamut::Params {
     } else {
         crate::gamut::Params::EDGE
     }
+}
+
+/// `2^stops`, the last one held on each thread: the finish asks it of
+/// every pixel's exposure, and most pixels' is the one before's (the
+/// picture's own, or a mask's at full weight). A new exposure takes the
+/// same `powf` as before, so every gain is the one it was, bit for bit.
+#[inline]
+fn exposure_gain(stops: f32) -> f32 {
+    thread_local! {
+        static LAST: std::cell::Cell<(u32, f32)> = const { std::cell::Cell::new((0, 1.0)) };
+    }
+    LAST.with(|cell| {
+        let (bits, gain) = cell.get();
+        if bits == stops.to_bits() {
+            return gain;
+        }
+        let gain = 2f32.powf(stops);
+        cell.set((stops.to_bits(), gain));
+        gain
+    })
 }
 
 /// The output rail's weights for `to_out`, computed once per matrix
@@ -1378,10 +1408,22 @@ pub fn mix_with(
         let lab = apply3(&LMS_TO_LAB, lms);
         let own = (lab[1] * lab[1] + lab[2] * lab[2]).sqrt();
         let hue = lab[2].atan2(lab[1]).to_degrees();
-        let [ra, rb] = reference.unwrap_or([lab[1], lab[2]]);
-        let seen = rb.atan2(ra).to_degrees();
-        let trust = confidence((ra * ra + rb * rb).sqrt());
-        let (shift, chroma_scale, light_scale) = mixer.at_with(seen, trust);
+        // The hue the bands read and its confidence, only where a band
+        // is moved or the black and white reads them: a mixer with no
+        // band moved shifts by nothing, scales by one and gains by
+        // 2⁰ whatever the hue (`Mixer::at_with` gives exactly that), and
+        // nothing else here reads the hue it was read at. The finish
+        // runs this pass for a color slider alone, at every pixel.
+        let (shift, chroma_scale, light_scale, seen, trust) = if mixer.is_identity() && !bw.enabled
+        {
+            (0.0, 1.0, 1.0, 0.0, 0.0)
+        } else {
+            let [ra, rb] = reference.unwrap_or([lab[1], lab[2]]);
+            let seen = rb.atan2(ra).to_degrees();
+            let trust = confidence((ra * ra + rb * rb).sqrt());
+            let (shift, chroma_scale, light_scale) = mixer.at_with(seen, trust);
+            (shift, chroma_scale, light_scale, seen, trust)
+        };
         let hue = hue + shift;
         let mut chroma = own * chroma_scale * light_scale;
         if color.enabled {
@@ -2446,9 +2488,11 @@ fn finish_in_bands<'l, T: Copy + Default + Send, const N: usize>(
 ) -> Vec<T> {
     // The mean the mixer and the black and white read a hue from,
     // only when one of them acts.
-    let reference = (global.mixer.enabled
+    let reference = (!global.mixer.is_identity()
         || global.bw.enabled
-        || locals.iter().any(|l| l.enabled && l.baked.mixer.enabled))
+        || locals
+            .iter()
+            .any(|l| l.enabled && !l.baked.mixer.is_identity()))
     .then(|| local_ab_at(image, reach));
     // The range masks' sample, at the global exposure alone, and the
     // same mean of their picture only when a color window reads it:
@@ -3145,6 +3189,80 @@ mod tests {
             grain: 0.0,
         };
         finish_pixel(px, &global, &[], m)
+    }
+
+    /// The exposure's gain held from the pixel before is the gain the
+    /// power gives, bit for bit, through repeats, changes and both zeros.
+    #[test]
+    fn the_held_exposure_gain_is_the_power_s() {
+        for stops in [0.0, 0.0, -0.0, 0.63, 0.63, 1.01, -2.5, -2.5, 0.0, 7.25] {
+            assert_eq!(
+                exposure_gain(stops).to_bits(),
+                2f32.powf(stops).to_bits(),
+                "{stops}"
+            );
+        }
+    }
+
+    /// Straight curves, skipped, give what their round trip through the
+    /// encoding and the tables gave, far under an 8-bit level's half
+    /// (2e-3), over a sweep of exposures and colors, the clip included.
+    #[test]
+    fn straight_curves_skipped_are_their_round_trip() {
+        let id = identity();
+        assert!(id.identity);
+        let trip = CurveLut {
+            identity: false,
+            ..id
+        };
+        let m = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let mut worst = 0.0f32;
+        for stops in [-3.0, -1.0, 0.0, 0.7, 2.0] {
+            let light = Light {
+                exposure: stops,
+                ..plain_look().light
+            };
+            for c in [
+                [0.18, 0.18, 0.18],
+                [0.9, 0.2, 0.05],
+                [0.01, 0.4, 0.8],
+                [3.0, 2.0, 0.5],
+                [0.0, 0.0, 0.0],
+                [0.002, 0.0005, 0.0],
+            ] {
+                let skipped = fp(c, &light, &Mixer::default(), &id, &m);
+                let tripped = fp(c, &light, &Mixer::default(), &trip, &m);
+                for k in 0..3 {
+                    worst = worst.max((skipped[k] - tripped[k]).abs());
+                }
+            }
+        }
+        assert!(worst < 1e-5, "worst {worst}");
+    }
+
+    /// With no band of the mixer moved and no black and white, the hue
+    /// the bands would read is not read: the pass is the same, bit for
+    /// bit, with any reference or none.
+    #[test]
+    fn an_unmoved_mixer_reads_no_reference() {
+        let color = Color {
+            enabled: true,
+            saturation: 0.2,
+            vibrance: 0.1,
+        };
+        let off = Mixer {
+            enabled: false,
+            ..Mixer::default()
+        };
+        for mixer in [Mixer::default(), off] {
+            for c in [[0.5, 0.3, 0.1], [0.05, 0.2, 0.6], [0.3, 0.3, 0.3]] {
+                let own = mix_with(c, &mixer, &color, &BlackWhite::OFF, &Tint::OFF, None);
+                for r in [[0.1, -0.05], [-0.2, 0.0], [0.0, 0.0]] {
+                    let read = mix_with(c, &mixer, &color, &BlackWhite::OFF, &Tint::OFF, Some(r));
+                    assert_eq!(read.map(f32::to_bits), own.map(f32::to_bits), "{c:?} {r:?}");
+                }
+            }
+        }
     }
 
     /// The picture's own look, everything at its default: what the

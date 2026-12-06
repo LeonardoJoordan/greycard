@@ -3,6 +3,256 @@
 //! scene and cut, and the Landscape button's offers.
 
 use super::*;
+use crate::export_diagnostics as diagnostics;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::thread::{Builder, JoinHandle};
+use std::time::Duration;
+
+type SubjectResult = Result<greycard_ai::Mask, String>;
+
+struct Inference {
+    planes: Vec<f32>,
+    prepared: Duration,
+    queued: Instant,
+    file: Option<PathBuf>,
+    reply: SyncSender<SubjectResult>,
+}
+
+/// One WebGPU session, run on one thread for the entire export. Each
+/// photo prepares the input and refines the result on its own thread.
+pub(crate) struct ExportSubject {
+    requests: Option<SyncSender<Inference>>,
+    stopped: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+    gpu_refiner: Option<Mutex<Option<greycard_gpu::MaskRefiner>>>,
+    preview_resizer: Option<Mutex<Option<greycard_gpu::PreviewResizer>>>,
+}
+
+impl ExportSubject {
+    pub(crate) fn new(
+        session: Option<Subject>,
+        store: Store,
+        gpu: Option<&greycard_gpu::Context>,
+    ) -> std::io::Result<Self> {
+        let gpu_refiner = gpu.and_then(|ctx| match greycard_gpu::MaskRefiner::new(ctx) {
+            Ok(refiner) => {
+                tracing::info!("export Subject: using GPU mask refinement");
+                Some(Mutex::new(Some(refiner)))
+            }
+            Err(err) => {
+                tracing::warn!("export Subject: GPU mask refinement unavailable: {err}");
+                None
+            }
+        });
+        let preview_resizer = gpu.and_then(|ctx| match greycard_gpu::PreviewResizer::new(ctx) {
+            Ok(resizer) => {
+                tracing::info!("export Subject: using GPU preview resize");
+                Some(Mutex::new(Some(resizer)))
+            }
+            Err(err) => {
+                tracing::warn!("export Subject: GPU preview resize unavailable: {err}");
+                None
+            }
+        });
+        let (requests, waiting) = mpsc::sync_channel::<Inference>(1);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = stopped.clone();
+        let worker = Builder::new()
+            .name("greycard export Subject".into())
+            .spawn(move || {
+                let mut session = session;
+                for mut request in waiting {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let result = Self::run(&mut session, &store, &mut request);
+                    let failed = result.is_err();
+                    let _ = request.reply.send(result);
+                    if failed {
+                        break;
+                    }
+                }
+                stop.store(true, Ordering::Relaxed);
+            })?;
+        Ok(Self {
+            requests: Some(requests),
+            stopped,
+            worker: Some(worker),
+            gpu_refiner,
+            preview_resizer,
+        })
+    }
+
+    pub(super) fn uses_gpu_mask_cache(&self) -> bool {
+        self.gpu_refiner.is_some()
+    }
+
+    pub(super) fn uses_gpu_preview_cache(&self) -> bool {
+        self.preview_resizer.is_some()
+    }
+
+    pub(super) fn resize_preview(
+        &self,
+        image: &WorkingImage,
+        file: Option<&Path>,
+    ) -> Option<WorkingImage> {
+        let resizer = self.preview_resizer.as_ref()?;
+        let size = greycard_render::export::fit_size(image.width, image.height, Some(PREVIEW))?;
+        let queued = Instant::now();
+        let waiting = diagnostics::span("queue_gpu_preview_resize", file);
+        let mut resizer = resizer.lock().ok()?;
+        drop(waiting);
+        let started = Instant::now();
+        let _resize = diagnostics::span("gpu_preview_resize", file);
+        let result = resizer
+            .as_mut()?
+            .resize(image, size, greycard_render::lanczos::taps);
+        match result {
+            Ok(image) => {
+                tracing::debug!(
+                    "export Subject: GPU preview resize {:.1} ms, waited {:.1} ms",
+                    started.elapsed().as_secs_f64() * 1e3,
+                    (started - queued).as_secs_f64() * 1e3,
+                );
+                Some(image)
+            }
+            Err(err @ greycard_gpu::Error::Unsupported(_)) => {
+                tracing::debug!("export Subject: CPU preview for this frame: {err}");
+                None
+            }
+            Err(err) => {
+                tracing::warn!("export Subject: GPU preview resize fell back to CPU: {err}");
+                *resizer = None;
+                None
+            }
+        }
+    }
+
+    fn refine_on_gpu(
+        &self,
+        mask: &greycard_ai::Mask,
+        guide: &[f32],
+        size: (usize, usize),
+        raster: (usize, usize),
+        radius: usize,
+        file: Option<&Path>,
+    ) -> Option<Vec<u8>> {
+        let refiner = self.gpu_refiner.as_ref()?;
+        let queued = Instant::now();
+        let waiting = diagnostics::span("queue_gpu_mask_refine", file);
+        let mut refiner = refiner.lock().ok()?;
+        drop(waiting);
+        let started = Instant::now();
+        let _refine = diagnostics::span("gpu_mask_refine", file);
+        let result = refiner.as_mut()?.refine(
+            (guide, size),
+            (&mask.data, (mask.width, mask.height)),
+            raster,
+            radius,
+            1e-3,
+        );
+        match result {
+            Ok(data) => {
+                tracing::debug!(
+                    "export Subject: GPU mask with resizes {:.1} ms, waited {:.1} ms",
+                    started.elapsed().as_secs_f64() * 1e3,
+                    (started - queued).as_secs_f64() * 1e3,
+                );
+                Some(data)
+            }
+            Err(err) => {
+                tracing::warn!("export Subject: GPU mask refinement fell back to CPU: {err}");
+                *refiner = None;
+                None
+            }
+        }
+    }
+
+    pub(crate) fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+
+    fn infer(&self, rgb: &Rgb8, file: Option<&Path>) -> SubjectResult {
+        let prepare = Instant::now();
+        let planes = {
+            let _input = diagnostics::span("subject_input", file);
+            Subject::input_planes(rgb)
+        };
+        let queued = Instant::now();
+        let (reply, answer) = mpsc::sync_channel(1);
+        let enqueue = diagnostics::span("queue_subject_inference", file);
+        self.requests
+            .as_ref()
+            .expect("the Subject queue lives with its session")
+            .send(Inference {
+                planes,
+                prepared: queued - prepare,
+                queued,
+                file: file.map(Path::to_path_buf),
+                reply,
+            })
+            .map_err(|e| e.to_string())?;
+        drop(enqueue);
+        let _reply = diagnostics::span("await_subject_inference", file);
+        answer.recv().map_err(|e| e.to_string())?
+    }
+
+    fn run(session: &mut Option<Subject>, store: &Store, request: &mut Inference) -> SubjectResult {
+        let load = Instant::now();
+        let file = request.file.as_deref();
+        let session = match session {
+            Some(session) => session,
+            None => {
+                let _model = diagnostics::span("load_subject_webgpu", file);
+                if greycard_ai::runtime::webgpu_free_memory()
+                    .is_some_and(|(free, _)| free < mask_needs(MaskModel::Subject))
+                {
+                    return Err("the card is short of room for Subject".into());
+                }
+                let loaded =
+                    Subject::load_model(store, &greycard_ai::SUBJECT_WEBGPU, &[Provider::WebGpu])
+                        .map_err(|e| e.to_string())?;
+                session.insert(loaded)
+            }
+        };
+        let infer = Instant::now();
+        let running = diagnostics::span("subject_inference_webgpu", file);
+        let matte = session
+            .mask_from_planes(std::mem::take(&mut request.planes))
+            .map_err(|e| e.to_string())?;
+        drop(running);
+        tracing::debug!(
+            "export Subject: input {:.1} ms, queue {:.1} ms, load {:.1} ms, inference {:.1} ms, frame {}",
+            request.prepared.as_secs_f64() * 1e3,
+            (load - request.queued).as_secs_f64() * 1e3,
+            (infer - load).as_secs_f64() * 1e3,
+            infer.elapsed().as_secs_f64() * 1e3,
+            request
+                .file
+                .as_deref()
+                .and_then(Path::file_name)
+                .unwrap_or_default()
+                .to_string_lossy(),
+        );
+        Ok(matte)
+    }
+}
+
+impl Drop for ExportSubject {
+    fn drop(&mut self) {
+        self.stop();
+        self.requests.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
 
 /// The found sky Foliage is cut by, by base develop and raster size,
 /// and what the status line said of it: a Sky with no picks too.
@@ -46,6 +296,23 @@ pub struct SkyReport {
 }
 
 impl Ai {
+    pub(crate) fn use_export_subject(&mut self, subject: Arc<ExportSubject>, print: Print) {
+        self.export_subject = Some((subject, print));
+    }
+
+    /// An export can borrow the editor's existing WebGPU session.
+    pub(crate) fn take_export_subject(&mut self) -> Option<Subject> {
+        self.subject.take_if(|s| {
+            s.provider() == Provider::WebGpu && s.model().id == greycard_ai::SUBJECT_WEBGPU.id
+        })
+    }
+
+    pub(crate) fn has_card_subject(&self) -> bool {
+        self.subject
+            .as_ref()
+            .is_some_and(|s| s.provider() != Provider::Cpu)
+    }
+
     /// A Subject model just arrived in the store: drop the one
     /// loaded, if any, so the next Subject mask picks up the new
     /// file rather than reusing the session's first choice forever.
@@ -98,26 +365,77 @@ impl Ai {
         {
             return Ok((base.clone(), *provider));
         }
-        self.mask_room(MaskModel::Subject)?;
-        let providers = &self.mask_providers();
-        if self.subject.is_none() {
-            self.cpu_chosen.subject = self.mask_cpu;
-        }
-        let Ai {
-            subject, preview, ..
-        } = self;
-        let (_, rgb, luma) = preview.as_ref().expect("a preview is made before a mask");
-        let subject = match subject {
-            Some(s) => s,
-            None => subject
-                .insert(Subject::load_model(store, model, providers).map_err(|e| e.to_string())?),
+        let (mask, provider) = if let Some((export, _)) = &self.export_subject {
+            if model.id != greycard_ai::SUBJECT_WEBGPU.id {
+                return Err("the export's Subject model changed".into());
+            }
+            let (_, rgb, _) = self
+                .preview
+                .as_ref()
+                .expect("a preview is made before a mask");
+            (export.infer(rgb, self.file.as_deref())?, Provider::WebGpu)
+        } else {
+            self.mask_room(MaskModel::Subject)?;
+            let providers = self.mask_providers();
+            if self.subject.is_none() {
+                self.cpu_chosen.subject = self.mask_cpu;
+            }
+            let (_, rgb, _) = self
+                .preview
+                .as_ref()
+                .expect("a preview is made before a mask");
+            let subject = match &mut self.subject {
+                Some(s) => s,
+                None => {
+                    let _load = diagnostics::span("load_subject", self.file.as_deref());
+                    self.subject.insert(
+                        Subject::load_model(store, model, &providers).map_err(|e| e.to_string())?,
+                    )
+                }
+            };
+            diagnostics::event("subject_provider", || {
+                serde_json::json!({
+                    "photo": self.file.as_deref().and_then(Path::file_name),
+                    "provider": format!("{:?}", subject.provider()),
+                })
+            });
+            let _infer = diagnostics::span("subject_inference", self.file.as_deref());
+            (
+                subject.mask(rgb).map_err(|e| e.to_string())?,
+                subject.provider(),
+            )
         };
-        let mask = subject.mask(rgb).map_err(|e| e.to_string())?;
-        let provider = subject.provider();
+        let (_, rgb, luma) = self
+            .preview
+            .as_ref()
+            .expect("a preview is made before a mask");
+        let refine_start = Instant::now();
         let radius = (rgb.width / 256).max(2);
-        let refined = refine(&mask, luma, rgb.width, rgb.height, radius, 1e-3);
-        dump(rgb, &mask, &refined);
-        let base = refined.resampled(raster.0, raster.1).to_u8();
+        let base = self
+            .export_subject
+            .as_ref()
+            .and_then(|(export, _)| {
+                export.refine_on_gpu(
+                    &mask,
+                    luma,
+                    (rgb.width, rgb.height),
+                    raster,
+                    radius,
+                    self.file.as_deref(),
+                )
+            })
+            .unwrap_or_else(|| {
+                let _refine = diagnostics::span("cpu_mask_refine", self.file.as_deref());
+                let refined = refine(&mask, luma, rgb.width, rgb.height, radius, 1e-3);
+                dump(rgb, &mask, &refined);
+                refined.resampled(raster.0, raster.1).to_u8()
+            });
+        if self.export_subject.is_some() {
+            tracing::debug!(
+                "export Subject: refine and resample {:.1} ms",
+                refine_start.elapsed().as_secs_f64() * 1e3
+            );
+        }
         self.subject_matte = Some((stamp, base.clone(), provider));
         Ok((base, provider))
     }

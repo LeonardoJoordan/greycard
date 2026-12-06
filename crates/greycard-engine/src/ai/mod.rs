@@ -73,6 +73,7 @@ pub struct Ai {
     file: Option<PathBuf>,
     providers: Vec<Provider>,
     subject: Option<Subject>,
+    export_subject: Option<(Arc<ExportSubject>, Print)>,
     sam: Option<Sam>,
     sky: Option<Sky>,
     /// The sky's prior and the landscape's groups of base develop
@@ -345,6 +346,7 @@ impl Ai {
             file: None,
             providers: Vec::new(),
             subject: None,
+            export_subject: None,
             sam: None,
             sky: None,
             scene: None,
@@ -371,10 +373,7 @@ impl Ai {
             parts_view: None,
             picture: None,
             cache: HashMap::new(),
-            print: crate::mask_base::Print {
-                hash: 0,
-                size: crate::mask_base::Size::Full,
-            },
+            print: Print::EMPTY,
             retouched: HashMap::new(),
             given: HashMap::new(),
             fell_back: std::collections::HashSet::new(),
@@ -446,6 +445,11 @@ impl Ai {
     /// The print of the open file's base under `edit` at `turn`, made
     /// at `size` ([`crate::mask_base::print`]).
     pub fn base_print(&self, edit: &Edit, turn: u8, size: crate::mask_base::Size) -> Print {
+        if size == crate::mask_base::Size::Full
+            && let Some((_, print)) = &self.export_subject
+        {
+            return *print;
+        }
         crate::mask_base::print(self.file.as_deref(), edit, turn, size)
     }
 

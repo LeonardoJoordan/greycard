@@ -253,6 +253,9 @@ fn load(
     // What waits on the frame's shape, shown by what the reader says
     // of it (§724), before the XMP's turn is made over it.
     sidecar.settle_shape(|turn| shape(f, turn));
+    if greycard_edit::workspace::enabled() {
+        return (sidecar, trouble);
+    }
     // What an XMP beside the frame has to say, when it has
     // changed since the sidecar last took its word. Reading
     // one is not behind the setting: writing an XMP is a

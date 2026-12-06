@@ -10,7 +10,7 @@ import { Theme, ScrollBars, LabelColumn, MenuFit } from "theme.slint";
 // The theme's name, the label column, and the menus' fit are read on
 // the Rust side's tests.
 export { Theme, ScrollBars, LabelColumn, MenuFit } from "theme.slint";
-import { Tips, EdgeArrow, PanelButton, Segmented, Typing, SliderKeys, ButtonKeys, Folds, ScrollPane, DragEdge, HeldKeys, SectionStack, SectionSlot, SectionDrag } from "controls.slint";
+import { Tips, EdgeArrow, PanelButton, Segmented, Toggle, Typing, SliderKeys, ButtonKeys, Folds, ScrollPane, DragEdge, HeldKeys, SectionStack, SectionSlot, SectionDrag } from "controls.slint";
 // The typed numbers are read on the Rust side (`entry.rs`).
 export { Typing, TypedNumber, SliderKeys, ButtonKeys } from "controls.slint";
 import { GridHead, GridPlace, StripPlace, StripSpan, LightroomRoot, ReportLine, Pt, ScopeMark, WheelGuide, Thumb, ThumbCell, MaskBox, MaskPick, PersonBox, CompareTile, FilterChip, FacetRow, FacetRange, FacetChip, RootChip, CollectionChip, CollectionChoice, SortMenu, RecentFolder, FolderRow, FolderTile, HistoryRow, SectionResets, LookRow, ProfileRow, MatchGroup, CarryRow, PresetRow, KeyRow, BindRow, ModelLine, KeywordChip, QueueRow, Panes, TabPanes } from "structs.slint";
@@ -46,6 +46,7 @@ import { LightroomSheet } from "panel/lightroom-sheet.slint";
 import { RawTherapeeSheet } from "panel/rawtherapee-sheet.slint";
 import { SyncSheet } from "panel/sync-sheet.slint";
 import { ExportSheet } from "panel/deliver.slint";
+import { JobExport } from "panel/job-export.slint";
 import { ImportSheet } from "panel/import-sheet.slint";
 import { SettingsSheet } from "panel/settings-sheet.slint";
 export { LanguageWords } from "panel/settings-sheet.slint";
@@ -62,6 +63,7 @@ import { CollectionsSection } from "panel/collections.slint";
 import { MetaSection } from "panel/meta.slint";
 import { CollectionSheet } from "panel/collection-sheet.slint";
 import { CollectionPickerSheet } from "panel/collection-picker-sheet.slint";
+import { PhotoWorkSheet } from "panel/photo-work-sheet.slint";
 import { ChoiceSheet } from "panel/choice-sheet.slint";
 import { KeysSheet } from "panel/keys-sheet.slint";
 
@@ -2945,6 +2947,11 @@ export component App inherits Window {
         // A row listening for a chord had the keys: the window's again.
         if (!root.settings-open && !root.sheet-open()) { keys.focus(); }
     }
+    in property <string> photo-work-location;
+    in property <bool> photo-work-open;
+    in property <bool> photo-work-can-resume;
+    in property <string> photo-work-message;
+    callback photo-work-answer(int);
     in-out property <string> sidecar-placement: "Beside the raw";
     in-out property <bool> xmp-sidecars: false;
     in-out property <bool> jpegs-apart: false;
@@ -3028,6 +3035,7 @@ export component App inherits Window {
     callback select-all();
     /// Ask the desktop for a folder, and open it in place of the
     /// current file list.
+    in-out property <bool> open-folder-subfolders;
     callback open-folder();
     /// Open the bug report form in the browser, filled in, and the
     /// log's folder beside it.
@@ -3299,7 +3307,7 @@ export component App inherits Window {
     /// Public so the Rust side asks the same question before it puts
     /// a sheet up of its own accord.
     public pure function sheet-open() -> bool {
-        return root.export-open || root.fetch-open || root.preset-open || root.rejects-open
+        return root.photo-work-open || root.export-open || root.job-settings-open || root.fetch-open || root.preset-open || root.rejects-open
             || root.delete-open || root.look-remove-open || root.look-rename-open || root.overwrite-open || root.archive-open || root.archive-rejects-open
             || root.time-shift-open
             || root.settings-open || root.sync-open || root.import-open || root.match-open
@@ -3335,13 +3343,13 @@ export component App inherits Window {
     // two cannot.
     property <int> entries-done: Typing.done;
     changed entries-done => {
-        if (root.export-open) { root.export-keys-back += 1; } else { keys.focus(); }
+        if (root.export-open || root.job-settings-open) { root.export-keys-back += 1; } else { keys.focus(); }
     }
     // A focused slider's keys that are not its own: the window's, as
     // if the keys had them.
     property <int> slider-passed: SliderKeys.passed;
     changed slider-passed => {
-        if (root.export-open) { root.export-key-passed += 1; } else { keys.key-pressed(SliderKeys.passed-key); }
+        if (root.export-open || root.job-settings-open) { root.export-key-passed += 1; } else { keys.key-pressed(SliderKeys.passed-key); }
     }
     property <int> export-keys-back;
     property <int> export-key-passed;
@@ -3389,7 +3397,7 @@ export component App inherits Window {
     // hand-back of their own; a sheet closed from Rust over another
     // left the one beneath deaf to Escape). The window's Escape serves
     // every sheet, and Tab goes into the ring from there.
-    property <int> sheets-up: (root.export-open ? 1 : 0) + (root.fetch-open ? 1 : 0)
+    property <int> sheets-up: (root.export-open ? 1 : 0) + (root.job-settings-open ? 1 : 0) + (root.fetch-open ? 1 : 0)
         + (root.preset-open ? 1 : 0) + (root.rejects-open ? 1 : 0) + (root.delete-open ? 1 : 0)
         + (root.look-remove-open ? 1 : 0) + (root.look-rename-open ? 1 : 0)
         + (root.overwrite-open ? 1 : 0) + (root.archive-open ? 1 : 0)
@@ -3506,6 +3514,7 @@ export component App inherits Window {
             // The settings sheet is declared last and so drawn over the
             // rest: Escape closes it first.
             if (chord == "Esc" && root.settings-open) { root.settings-open = false; return accept; }
+            if (chord == "Esc" && root.job-settings-open) { root.job-settings-open = false; return accept; }
             if (chord == "Esc" && root.export-open) { root.export-open = false; return accept; }
             if (chord == "Esc" && root.import-open) { root.import-open = false; return accept; }
             if (chord == "Esc" && root.fetch-open) { root.fetch-answered(false); return accept; }
@@ -4105,8 +4114,58 @@ export component App inherits Window {
         }
     }
 
-    VerticalLayout {
-        HorizontalLayout {
+    in-out property <string> job-output-folder;
+    in-out property <string> job-folder-name;
+    in-out property <bool> job-settings-open;
+    in-out property <int> job-exposure-mode;
+    in-out property <bool> job-group-games;
+    in-out property <bool> job-prefix-capture-time;
+    in-out property <bool> job-review-focus;
+    in property <string> job-settings-error;
+    in property <string> job-format-summary;
+    in property <string> job-export-mark-image;
+    in-out property <string> job-export-format;
+    in-out property <float> job-export-quality;
+    in-out property <string> job-export-size;
+    in-out property <string> job-export-custom;
+    in-out property <string> job-export-space;
+    in-out property <bool> job-export-embed;
+    in-out property <string> job-export-sharpen;
+    in-out property <string> job-export-metadata;
+    in-out property <string> job-export-mark;
+    in-out property <string> job-export-mark-text;
+    in-out property <string> job-export-mark-image-name;
+    in-out property <string> job-export-mark-color;
+    in-out property <string> job-export-mark-position;
+    in-out property <float> job-export-mark-size;
+    in-out property <float> job-export-mark-margin;
+    in-out property <float> job-export-mark-opacity;
+    in-out property <bool> job-export-border;
+    in-out property <float> job-export-border-width;
+    in-out property <string> job-export-border-color;
+    in-out property <bool> job-defer-previews: true;
+    in property <int> job-frame-count;
+    in property <bool> job-running;
+    in property <string> job-result;
+    in property <string> job-result-path;
+    in property <bool> job-result-failed;
+    in property <bool> job-result-folder;
+    in property <bool> job-has-diagnostics;
+    pure callback job-destination(string, string) -> string;
+    callback job-choose-folder();
+    callback job-settings();
+    callback job-settings-save();
+    callback job-export-mark-choose();
+    callback job-start();
+    callback job-preview-mode(bool);
+    callback job-dismiss-result();
+    callback job-show-output();
+    callback job-show-diagnostics();
+
+    HorizontalLayout {
+        VerticalLayout {
+            horizontal-stretch: 1;
+            HorizontalLayout {
             // The left pane's room: the pane itself is drawn over it,
             // after the grid (below), so that the grid, which covers
             // the rest of the window, leaves it showing.
@@ -4234,9 +4293,44 @@ export component App inherits Window {
                 frame-menu(x, y) => { root.frame-menu-at(-1, x, y); }
                 menu-shown => { return root.menu-shown(); }
             }
+            }
 
-            // Panel.
-            // Put away by F8 or Tab, as the left pane is.
+        // The strip ends at the develop panel's edge.
+        strip := Filmstrip {
+            height: root.strip-h;
+            visible: !root.strip-hidden;
+            thumbs: root.thumbs;
+            cells: root.strip-cells;
+            selected <=> root.selected;
+            frame-clicked(a, b, c) => { root.commit-title(); root.frame-clicked(a, b, c); }
+            frame-middle-clicked(r) => {
+                if (!root.sheet-open()) { root.frame-sync-asked(r); }
+            }
+            frame-menu(r, x, y) => { root.frame-menu-at(r, x, y); }
+            stack-clicked(r) => { root.stack-badge(r); }
+            menu-shown => { return root.menu-shown(); }
+            ctrl-click-menu: root.ctrl-click-menu;
+            menu-at: root.grid-open ? -1 : root.menu-at;
+            meta-stars: root.meta-stars;
+            shape: root.grid-shape;
+            strip-photo: root.strip-photo;
+            strip-ring: root.strip-ring;
+            strip-pad: root.strip-pad;
+            cell-h: root.strip-cell-h;
+            strip-place(r, s) => { return root.strip-place(r, s); }
+            strip-length(s) => { return root.strip-length(s); }
+            strip-foot: root.strip-foot;
+            strip-relay => { root.strip-relay(); }
+            strip-renew => { root.strip-renew(); }
+            strip-report => { root.strip-report(); }
+            bar-length(a, b) => { return root.bar-length(a, b); }
+            bar-offset(a, b, c) => { return root.bar-offset(a, b, c); }
+            bar-drag(a, b, c, d) => { return root.bar-drag(a, b, c, d); }
+            bar-awake <=> root.strip-bar-awake;
+            focus-keys => { keys.focus(); }
+        }
+        }
+            // Panel. Put away by F8 or Tab, as the left pane is.
             if !root.right-hidden: Rectangle {
                 width: root.right-w;
                 background: Theme.surface;
@@ -4368,7 +4462,7 @@ export component App inherits Window {
                         // scope, whose height is the scope's), the tab
                         // bar and over the footer, none of which reads
                         // the list.
-                        room: root.height - root.strip-h - head.preferred-height - tabs.preferred-height - panel-foot.height;
+                        room: root.height - job-export.height - head.preferred-height - tabs.preferred-height - panel-foot.height;
                         adjustment-names <=> root.adjustment-names;
                         target <=> root.target;
                         adjustment-on <=> root.adjustment-on;
@@ -5578,7 +5672,6 @@ export component App inherits Window {
                             // File menu
                             text: root.export-running ? @tr("Stop export") : @tr("Export...");
                             icon: @image-url("icons/image-down.svg");
-                            primary: !root.export-running;
                             enabled: root.export-running || (!root.busy && root.selected >= 0 && !root.culling);
                             clicked => {
                                 if (root.export-running) { root.export-stop(); } else { root.export-open = true; }
@@ -5586,44 +5679,32 @@ export component App inherits Window {
                         }
                     }
                 }
+                job-export := JobExport {
+                    visible: root.shown-tab == "Develop" || root.job-result != "";
+                    height: self.visible ? self.preferred-height : 0px;
+                    output-folder <=> root.job-output-folder;
+                    folder-name <=> root.job-folder-name;
+                    format-summary: root.job-format-summary;
+                    frame-count: root.job-frame-count;
+                    interactive: !root.sheet-open() && !root.grid-open;
+                    enabled: !root.busy && !root.export-running && !root.culling && !root.import-running && !root.queue-view-on;
+                    running: root.job-running;
+                    defer-previews <=> root.job-defer-previews;
+                    preview-mode(on) => { root.job-preview-mode(on); }
+                    destination: root.job-destination(root.job-output-folder, root.job-folder-name);
+                    choose-folder => { root.job-choose-folder(); }
+                    settings => { root.job-settings(); }
+                    start => { keys.focus(); root.job-start(); }
+                    result: root.job-result;
+                    result-failed: root.job-result-failed;
+                    result-folder: root.job-result-folder;
+                    has-diagnostics: root.job-has-diagnostics;
+                    dismiss-result => { root.job-dismiss-result(); }
+                    show-output => { root.job-show-output(); }
+                    diagnostics => { root.job-show-diagnostics(); }
+                }
                 }
             }
-        }
-
-        // Filmstrip.
-        strip := Filmstrip {
-            height: root.strip-h;
-            visible: !root.strip-hidden;
-            thumbs: root.thumbs;
-            cells: root.strip-cells;
-            selected <=> root.selected;
-            frame-clicked(a, b, c) => { root.commit-title(); root.frame-clicked(a, b, c); }
-            frame-middle-clicked(r) => {
-                if (!root.sheet-open()) { root.frame-sync-asked(r); }
-            }
-            frame-menu(r, x, y) => { root.frame-menu-at(r, x, y); }
-            stack-clicked(r) => { root.stack-badge(r); }
-            menu-shown => { return root.menu-shown(); }
-            ctrl-click-menu: root.ctrl-click-menu;
-            menu-at: root.grid-open ? -1 : root.menu-at;
-            meta-stars: root.meta-stars;
-            shape: root.grid-shape;
-            strip-photo: root.strip-photo;
-            strip-ring: root.strip-ring;
-            strip-pad: root.strip-pad;
-            cell-h: root.strip-cell-h;
-            strip-place(r, s) => { return root.strip-place(r, s); }
-            strip-length(s) => { return root.strip-length(s); }
-            strip-foot: root.strip-foot;
-            strip-relay => { root.strip-relay(); }
-            strip-renew => { root.strip-renew(); }
-            strip-report => { root.strip-report(); }
-            bar-length(a, b) => { return root.bar-length(a, b); }
-            bar-offset(a, b, c) => { return root.bar-offset(a, b, c); }
-            bar-drag(a, b, c, d) => { return root.bar-drag(a, b, c, d); }
-            bar-awake <=> root.strip-bar-awake;
-            focus-keys => { keys.focus(); }
-        }
     }
 
     // The arrows on the viewport's edges, one for each thing that
@@ -6069,6 +6150,10 @@ export component App inherits Window {
                         text: @tr("Open folder...");
                         icon: @image-url("icons/folder-open.svg");
                         clicked => { keys.focus(); root.open-folder(); }
+                    }
+                    Toggle {
+                        label: @tr("Include subfolders");
+                        checked <=> root.open-folder-subfolders;
                     }
                     if root.open-folder-name != "" || root.open-folder-note != ""
                         || root.recent-folders.length > 0: folder-name := FolderName {
@@ -6607,7 +6692,7 @@ export component App inherits Window {
         x: root.width - root.right-w;
         y: 0;
         width: 4px;
-        height: root.height - root.strip-h;
+        height: root.height;
         started => { root.size-from = root.right-w; }
         dragged(d) => { root.right-size = clamp(root.size-from - d, 280px, root.right-most); }
         evened => { root.right-size = 334px; }
@@ -6615,7 +6700,7 @@ export component App inherits Window {
     if !root.strip-hidden && !root.grid-open: strip-edge := DragEdge {
         x: 0;
         y: root.height - root.strip-h;
-        width: root.width;
+        width: root.width - root.right-w;
         height: 4px;
         started => { root.size-from = root.strip-photo; }
         dragged(d) => {
@@ -6722,6 +6807,12 @@ export component App inherits Window {
 
     // The move-rejects sheet: how many and where, until answered.
     // Never a delete, and undone by Move back, which it says.
+    if root.photo-work-open: PhotoWorkSheet {
+        message: root.photo-work-message;
+        can-resume: root.photo-work-can-resume;
+        answered(choice) => { root.photo-work-answer(choice); keys.focus(); }
+    }
+
     if root.rejects-open: RejectsSheet {
         rejects-text: root.rejects-text;
         rejects-answered(a) => {
@@ -7099,6 +7190,43 @@ export component App inherits Window {
         key-passed: root.export-key-passed;
     }
 
+    if root.job-settings-open: ExportSheet {
+        job-mode: true;
+        job-settings-error: root.job-settings-error;
+        export-open <=> root.job-settings-open;
+        exposure-mode <=> root.job-exposure-mode;
+        group-games <=> root.job-group-games;
+        prefix-capture-time <=> root.job-prefix-capture-time;
+        review-focus <=> root.job-review-focus;
+        export => { root.job-settings-save(); }
+        frame-width <=> root.frame-width;
+        frame-height <=> root.frame-height;
+        custom-edge(a) => { return root.custom-edge(a); }
+        output-sharpened: root.export-output-sharpened;
+        export-mark-choose => { root.job-export-mark-choose(); }
+        keys-back: root.export-keys-back;
+        key-passed: root.export-key-passed;
+        export-format <=> root.job-export-format;
+        export-quality <=> root.job-export-quality;
+        export-size <=> root.job-export-size;
+        export-custom <=> root.job-export-custom;
+        export-space <=> root.job-export-space;
+        export-embed <=> root.job-export-embed;
+        export-sharpen <=> root.job-export-sharpen;
+        export-metadata <=> root.job-export-metadata;
+        export-mark <=> root.job-export-mark;
+        export-mark-text <=> root.job-export-mark-text;
+        export-mark-image-name <=> root.job-export-mark-image-name;
+        export-mark-color <=> root.job-export-mark-color;
+        export-mark-position <=> root.job-export-mark-position;
+        export-mark-size <=> root.job-export-mark-size;
+        export-mark-margin <=> root.job-export-mark-margin;
+        export-mark-opacity <=> root.job-export-mark-opacity;
+        export-border <=> root.job-export-border;
+        export-border-width <=> root.job-export-border-width;
+        export-border-color <=> root.job-export-border-color;
+    }
+
     // The import sheet, over everything, until started or left.
     if root.import-open: ImportSheet {
         import-open <=> root.import-open;
@@ -7136,6 +7264,7 @@ export component App inherits Window {
         caches-dir: root.about-caches-dir;
         log-dir: root.about-log-dir;
         dir-clicked(i) => { root.about-dir-clicked(i); }
+        photo-work-location: root.photo-work-location;
         sidecar-placement <=> root.sidecar-placement;
         xmp-sidecars <=> root.xmp-sidecars;
         jpegs-apart <=> root.jpegs-apart;

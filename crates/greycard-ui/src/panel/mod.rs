@@ -1,5 +1,6 @@
 pub(crate) mod archive;
 pub(crate) mod assets;
+pub(crate) mod batch_edit;
 pub(crate) mod browser;
 pub(crate) mod bursts;
 pub(crate) mod camera_match;

@@ -168,8 +168,9 @@ fn the_scene_vignette_renders_as_before() {
 /// before the vignette's place, then taken again when the gamut op came
 /// in the clamp's place (`crate::gamut`), which moves the bytes of
 /// every finish but AgX's; the place's own change was held to the old
-/// hash before.
-const SCENE_HASH: u64 = 0xc284_48f7_3e04_fd65;
+/// hash before. Taken again when straight curves stopped their sRGB
+/// round trip (§769), which moves a pixel by a rounding at most.
+const SCENE_HASH: u64 = 0x5c7f_085d_71bf_bcd0;
 
 fn placed(vignette: Vignette, place: Place) -> Vignette {
     Vignette { place, ..vignette }

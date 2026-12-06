@@ -236,6 +236,7 @@ pub struct Edited {
     /// reduced develops wait for it, so the two decoded frames beside
     /// the open one are never in hand at once.
     prefetching: std::sync::atomic::AtomicBool,
+    deferred: std::sync::atomic::AtomicBool,
     /// The look and profile directories the keys read: the user's
     /// (`None`), or a test's.
     dirs: Mutex<Option<(PathBuf, PathBuf)>>,
@@ -428,6 +429,7 @@ impl Edited {
             open: Mutex::new(None),
             touched: Mutex::new(Instant::now()),
             prefetching: std::sync::atomic::AtomicBool::new(false),
+            deferred: std::sync::atomic::AtomicBool::new(false),
             dirs: Mutex::new(None),
             made_under: Mutex::new(String::new()),
         };
@@ -479,6 +481,16 @@ impl Edited {
         self.open.lock().expect("open frame").is_some()
     }
 
+    /// Keep using cached pictures, but leave background develops for later.
+    pub fn defer_develops(&self, on: bool) {
+        self.deferred
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn develops_deferred(&self) -> bool {
+        self.deferred.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The ISO the frame is held with, as its row gave it.
     pub fn iso_of(&self, frame: &Key) -> Iso {
         self.wants().get(frame).and_then(|h| h.iso)
@@ -490,7 +502,8 @@ impl Edited {
     /// `None` otherwise. Reads the sidecar for the key when that is not
     /// known yet, so on a thumbnail's thread.
     pub fn wants_develop(&self, frame: &Key) -> Option<u64> {
-        if self.is_open(frame) || !self.holds(frame) || !self.cache_on() {
+        if self.develops_deferred() || self.is_open(frame) || !self.holds(frame) || !self.cache_on()
+        {
             return None;
         }
         let Shows::Edit(key) = self.shows(frame) else {

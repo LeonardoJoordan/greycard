@@ -71,6 +71,7 @@ mod pane;
 pub(crate) mod tests;
 mod view;
 mod watcher;
+pub(crate) mod workspace;
 
 use self::{
     checks::offline_of,
@@ -131,6 +132,7 @@ fn count_listed(lib: &greycard_library::Library, under: &[PathBuf], only: bool) 
 #[derive(Default)]
 pub(crate) struct Library {
     pub(crate) roots: Roots,
+    recursive_folder: Option<PathBuf>,
     /// The roots file; none for a run whose roots came from the
     /// command line, which leaves the user's alone, and none when the
     /// file could not be read, so it is not written over.
@@ -278,6 +280,7 @@ enum Purpose {
         view: View,
         asked: Instant,
         select: Select,
+        recursive_folder: Option<PathBuf>,
     },
     /// The browser's list read again, and merged into what it holds.
     Merge,
@@ -302,6 +305,7 @@ pub(crate) enum Select {
 pub(crate) enum Listing {
     /// A folder, listed off the window's thread.
     Folder(PathBuf),
+    FolderWithSubfolders(PathBuf),
     /// Files given, as the desktop or the command line hand them over.
     Files(Vec<PathBuf>),
 }
@@ -311,7 +315,7 @@ enum Source {
     /// A folder's files, listed off the window's thread; the folder is
     /// made canonical there by every read, so a link retargeted
     /// meanwhile is seen.
-    Folder(PathBuf),
+    Folder { path: PathBuf, recursive: bool },
     /// Files given, as they are; their folders made canonical off the
     /// window's thread.
     Files(Vec<PathBuf>),
@@ -459,6 +463,7 @@ pub(crate) struct Brought {
 /// A read done: the list as the disk has it now, and the sidecars of
 /// the files new to it.
 pub(crate) struct Found {
+    work: Option<std::io::Result<workspace::Opening>>,
     purpose: Purpose,
     generation: u64,
     token: u64,

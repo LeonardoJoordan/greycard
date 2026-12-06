@@ -29,6 +29,7 @@ mod finder;
 mod gpu_errors;
 mod gpu_lost;
 mod headless;
+mod job_export;
 mod keys;
 mod library;
 mod lightbox;
@@ -121,6 +122,12 @@ pub(crate) use greycard_slint::*;
     about = "RAW editor: open a file or a folder, develop it, export it"
 )]
 struct Cli {
+    #[arg(long, hide = true, value_name = "JOB")]
+    supervise_export_job: Option<std::path::PathBuf>,
+    #[arg(long, hide = true, value_name = "JOB")]
+    run_export_job: Option<std::path::PathBuf>,
+    #[arg(long, hide = true, value_name = "JOB")]
+    resume_export_job: Option<std::path::PathBuf>,
     /// A RAW, JPEG, PNG or TIFF file to open, or a directory of them.
     /// Without one: the last file's folder if the settings remember
     /// one that still exists, else the desktop's folder chooser.
@@ -797,6 +804,7 @@ impl State {
                 overridden: None,
                 setup_ran: false,
                 also_at_start: Vec::new(),
+                export_resume: None,
                 preview_temperature: None,
                 show_mask: None,
                 show_patch: None,
@@ -990,6 +998,7 @@ impl State {
                 shown_white: None,
                 debounce: slint::Timer::default(),
                 save_timer: slint::Timer::default(),
+                batch_edit: None,
                 image_size: (1, 1),
                 opened_sizes: Vec::new(),
                 zoom: 0.0,
@@ -1161,6 +1170,7 @@ pub(crate) fn install_callbacks(app: &App, state: Rc<Shared>, worker: Rc<Worker>
     panel::color::install(app, &state, &worker);
     panel::viewport::install(app, &state, &worker);
     panel::deliver::install(app, &state, &worker);
+    job_export::install(app, &state, &worker);
     panel::export_queue::install(app, &state, &worker);
     panel::queue_view::install(app, &state, &worker);
     panel::edit::install(app, &state, &worker);

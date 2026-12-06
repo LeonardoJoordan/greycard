@@ -237,9 +237,11 @@ pub(crate) fn copy_sidecar(copy: &Path, placement: Placement) -> PathBuf {
 
 /// Whether frame `c` is one the window follows on an archive's copy.
 pub(crate) fn followed(st: &State, c: usize) -> bool {
-    st.files
-        .get(c)
-        .is_some_and(|f| st.work.sync.followed.contains_key(f))
+    st.window.placement != Placement::Workspace
+        && st
+            .files
+            .get(c)
+            .is_some_and(|f| st.work.sync.followed.contains_key(f))
 }
 
 /// The local frame the window follows on the archive's copy at `path`,
@@ -271,7 +273,7 @@ pub(crate) fn follow_for_test(st: &mut State, copy: PathBuf, local: PathBuf, arc
 /// follows it there: the editor works on the local copy, and the
 /// archive's is written from it (§233).
 pub(crate) fn after_save(st: &mut State, c: usize) {
-    if !st.window.write_sidecars {
+    if !st.window.write_sidecars || st.window.placement == Placement::Workspace {
         return;
     }
     let Some(frame) = st.files.get(c).cloned() else {

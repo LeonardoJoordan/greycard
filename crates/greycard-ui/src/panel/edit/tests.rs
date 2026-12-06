@@ -1140,6 +1140,10 @@ fn a_section_opened_at_the_foot_under_one_at_a_time_comes_into_view() {
     ] {
         let app = window(3);
         app.window().set_size(slint::LogicalSize::new(w, h));
+        // Keep the height of the tool view with the delivery footer in place.
+        let (_, delivery) = crate::testing::by_id(&app, "App::job-export");
+        let extra = delivery.height - app.get_strip_h();
+        app.window().set_size(slint::LogicalSize::new(w, h + extra));
         let (_state, _worker) = crate::testing::state_for(&app, Vec::new());
         for (_, _, set) in FOLDS {
             set(&app, true);

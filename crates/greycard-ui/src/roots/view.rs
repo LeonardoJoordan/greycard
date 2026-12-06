@@ -317,6 +317,7 @@ fn send_view(
             view,
             asked,
             select,
+            recursive_folder: None,
         },
     };
     drop(st);
@@ -355,10 +356,11 @@ pub(crate) fn open_listing(
     // generation, and nothing is loading any more.
     st.views.view_generation += 1;
     loading_done(&mut st.views.library, app);
+    let recursive = matches!(&listing, Listing::FolderWithSubfolders(_));
     let (source, what) = match listing {
-        Listing::Folder(dir) => {
-            let what = dir.display().to_string();
-            (Source::Folder(dir), what)
+        Listing::Folder(path) | Listing::FolderWithSubfolders(path) => {
+            let what = path.display().to_string();
+            (Source::Folder { path, recursive }, what)
         }
         Listing::Files(files) => {
             let what = match files.as_slice() {
@@ -370,7 +372,7 @@ pub(crate) fn open_listing(
     };
     app.set_status(tr!("opening {what}...", what = what).into());
     let at = match &source {
-        Source::Folder(dir) => one_root_named(&st.views.library.roots, [dir.as_path()]),
+        Source::Folder { path, .. } => one_root_named(&st.views.library.roots, [path.as_path()]),
         Source::Files(files) => {
             one_root_named(&st.views.library.roots, files.iter().map(PathBuf::as_path))
         }
@@ -386,6 +388,13 @@ pub(crate) fn open_listing(
         }),
         read: AtomicUsize::new(0),
     });
+    let recursive_folder = match &source {
+        Source::Folder {
+            path,
+            recursive: true,
+        } => Some(path.clone()),
+        _ => None,
+    };
     let look = Look {
         generation: st.views.view_generation,
         token: 0,
@@ -405,6 +414,7 @@ pub(crate) fn open_listing(
             view: View::Folder,
             asked,
             select,
+            recursive_folder,
         },
     };
     drop(st);
@@ -542,6 +552,13 @@ pub(crate) fn loading_words(read: usize, total: usize, waiting: Option<&str>) ->
 /// the index. None when there is nothing to read it from.
 pub(super) fn ask(st: &State) -> Option<Look> {
     let (source, roots) = match &st.views.view {
+        View::Folder if st.views.library.recursive_folder.is_some() => (
+            Source::Folder {
+                path: st.views.library.recursive_folder.clone()?,
+                recursive: true,
+            },
+            Vec::new(),
+        ),
         View::Folder => {
             let dir = st
                 .files
@@ -565,7 +582,13 @@ pub(super) fn ask(st: &State) -> Option<Look> {
             }
             // A folder's view looks at no root: a root gone away (a
             // share that does not answer) is none of its business.
-            (Source::Folder(dir), Vec::new())
+            (
+                Source::Folder {
+                    path: dir,
+                    recursive: false,
+                },
+                Vec::new(),
+            )
         }
         View::Roots(_) | View::Branch { .. } => {
             let lib = st.views.index_reader.as_ref()?;
@@ -630,7 +653,7 @@ pub(super) fn ask(st: &State) -> Option<Look> {
     };
     let known = match source {
         Source::Roots { .. } | Source::Collection { .. } => st.views.library.readable.clone(),
-        Source::Folder(_) | Source::Files(_) | Source::Queue { .. } => HashSet::new(),
+        Source::Folder { .. } | Source::Files(_) | Source::Queue { .. } => HashSet::new(),
     };
     Some(Look {
         purpose: Purpose::Merge,

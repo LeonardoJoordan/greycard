@@ -42,15 +42,23 @@ pub enum Size {
 pub struct Print {
     pub hash: u64,
     pub size: Size,
+    /// The disk key written by older builds for a manual lens correction of -0.0.
+    pub(crate) legacy_zero_hash: Option<u64>,
 }
 
 impl Print {
+    pub(crate) const EMPTY: Self = Self {
+        hash: 0,
+        size: Size::Full,
+        legacy_zero_hash: None,
+    };
+
     /// A test's print of the full develop: `hash` itself.
     #[cfg(any(test, feature = "testing"))]
     pub fn test(hash: u64) -> Self {
         Self {
             hash,
-            size: Size::Full,
+            ..Self::EMPTY
         }
     }
 }
@@ -80,7 +88,7 @@ impl Base {
 /// quarter turns, made at `size`. `None` for no file (a test's
 /// picture). See the module.
 pub fn print(file: Option<&Path>, edit: &Edit, turn: u8, size: Size) -> Print {
-    let base = base_edit(edit, size);
+    let mut base = base_edit(edit, size);
     // The lens database is read only while the edit corrects by its
     // profile, as the develop key takes it.
     let lenses = (base.lens.enabled && base.lens.profile)
@@ -113,12 +121,25 @@ pub fn print(file: Option<&Path>, edit: &Edit, turn: u8, size: Size) -> Print {
         }
         None => 0u8.hash(&mut h),
     }
-    greycard_edit_io::key::develop_key(&base, lenses.as_deref()).hash(&mut h);
-    (turn % 4).hash(&mut h);
-    size.hash(&mut h);
+    let hash = |base: &Edit| {
+        let mut h = h.clone();
+        greycard_edit_io::key::develop_key(base, lenses.as_deref()).hash(&mut h);
+        (turn % 4).hash(&mut h);
+        size.hash(&mut h);
+        h.finish()
+    };
+    let legacy_zero_hash = (base.lens.manual == 0.0).then(|| {
+        // Both signed zeros mean no manual correction, but the develop
+        // key hashes their different JSON representations.
+        base.lens.manual = -0.0;
+        let legacy = hash(&base);
+        base.lens.manual = 0.0;
+        legacy
+    });
     Print {
-        hash: h.finish(),
+        hash: hash(&base),
         size,
+        legacy_zero_hash,
     }
 }
 

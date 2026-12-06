@@ -141,6 +141,18 @@ impl Ai {
         turn: u8,
         width: usize,
     ) -> Option<PathBuf> {
+        self.cached_paths_at(shape, model, turn, width)?.next()
+    }
+
+    /// The current disk path first, followed by the compatible path an
+    /// older build could have used for the same base.
+    fn cached_paths_at(
+        &self,
+        shape: &Shape,
+        model: Option<&'static Model>,
+        turn: u8,
+        width: usize,
+    ) -> Option<impl Iterator<Item = PathBuf>> {
         if !self.disk {
             return None;
         }
@@ -157,6 +169,16 @@ impl Ai {
         file.hash(&mut h);
         model.id.hash(&mut h);
         prompt.hash(&mut h);
+        if matches!(shape, Shape::Subject {} | Shape::Background {})
+            && let Some((export, _)) = &self.export_subject
+        {
+            if export.uses_gpu_mask_cache() {
+                "gpu-guided-mask-v2".hash(&mut h);
+            }
+            if export.uses_gpu_preview_cache() {
+                "gpu-subject-preview-v2".hash(&mut h);
+            }
+        }
         if matches!(shape, Shape::Sky { .. }) {
             SKY_PIPELINE.hash(&mut h);
             store.have(&SAM).hash(&mut h);
@@ -206,7 +228,12 @@ impl Ai {
         if self.print.size == crate::mask_base::Size::Reduced {
             "reduced".hash(&mut h);
         }
-        Some(root.join(format!("{:016x}-{:016x}.png", h.finish(), self.print.hash)))
+        let slot = h.finish();
+        Some(
+            std::iter::once(self.print.hash)
+                .chain(self.print.legacy_zero_hash)
+                .map(move |hash| root.join(format!("{slot:016x}-{hash:016x}.png"))),
+        )
     }
 
     /// Whether the raster for `shape` of the frame at `file` at `turn`
@@ -245,8 +272,8 @@ impl Ai {
             _ => &[RASTER_WIDTH],
         };
         if widths.iter().any(|&w| {
-            self.cached_path_at(shape, None, turn, w)
-                .is_some_and(|p| p.is_file())
+            self.cached_paths_at(shape, None, turn, w)
+                .is_some_and(|mut paths| paths.any(|p| p.is_file()))
         }) {
             return Ready::Cached;
         }
@@ -300,10 +327,11 @@ impl Ai {
         let aspect = full.1 as f32 / full.0 as f32;
         let width = raster_width(shape, (full.0 as usize, full.1 as usize));
         let height = raster_height(width, aspect);
-        let path = self.cached_path_at(shape, None, turn, width)?;
         // A row either way is the same aspect rounded at another size:
         // the open frame's develop and the reduced one's halved mosaic.
-        let data = read_raster_near(&path, width, height)?;
+        let data = self
+            .cached_paths_at(shape, None, turn, width)?
+            .find_map(|path| read_raster_near(&path, width, height))?;
         Some(Arc::new(Raster::from_data(aspect, width, data)))
     }
 
@@ -634,8 +662,9 @@ impl Ai {
         let width = raster_width(shape, frame);
         let aspect = frame.1 as f32 / frame.0.max(1) as f32;
         let height = raster_height(width, aspect);
-        let path = self.cached_path_at(shape, model, turn, width)?;
-        let data = read_raster(&path, width, height)?;
+        let data = self
+            .cached_paths_at(shape, model, turn, width)?
+            .find_map(|path| read_raster(&path, width, height))?;
         let raster = Arc::new(Raster::from_data(aspect, width, data));
         self.cache
             .insert((key, turn), (shape.clone(), self.print, raster.clone()));
@@ -688,13 +717,11 @@ impl Ai {
         let height = raster_height(width, aspect);
         self.print = base.print;
         self.salt = Some(under);
-        let path = self.cached_path_at(shape, model, turn, width);
+        let data = self
+            .cached_paths_at(shape, model, turn, width)
+            .and_then(|mut paths| paths.find_map(|path| read_raster(&path, width, height)));
         self.salt = None;
-        let raster = Arc::new(Raster::from_data(
-            aspect,
-            width,
-            read_raster(&path?, width, height)?,
-        ));
+        let raster = Arc::new(Raster::from_data(aspect, width, data?));
         self.retouched.insert(
             (key, turn),
             (shape.clone(), under, base.print, raster.clone()),
@@ -998,8 +1025,45 @@ impl Ai {
         kind: greycard_render::finish::Source,
     ) {
         if self.preview.as_ref().is_none_or(|p| p.0 != stamp) {
-            let rgb = preview(image, edit, kind);
+            let start = self.export_subject.as_ref().map(|_| Instant::now());
+            let fitted = self
+                .export_subject
+                .as_ref()
+                .and_then(|(export, _)| export.resize_preview(image, self.file.as_deref()));
+            let finish = start.map(|_| Instant::now());
+            let _finish =
+                crate::export_diagnostics::span("finish_subject_preview", self.file.as_deref());
+            let rgb = if let Some(fitted) = fitted.as_ref() {
+                display_sized(
+                    fitted,
+                    edit,
+                    kind,
+                    None,
+                    (image.width as u32, image.height as u32),
+                )
+            } else {
+                preview(image, edit, kind)
+            };
             let luma = rgb.luma();
+            if let Some(finish) = finish
+                && fitted.is_some()
+            {
+                tracing::debug!(
+                    "export Subject: preview finishing {:.1} ms",
+                    finish.elapsed().as_secs_f64() * 1e3,
+                );
+            }
+            if let Some(start) = start {
+                tracing::debug!(
+                    "export Subject: preview {:.1} ms, frame {}",
+                    start.elapsed().as_secs_f64() * 1e3,
+                    self.file
+                        .as_deref()
+                        .and_then(Path::file_name)
+                        .unwrap_or_default()
+                        .to_string_lossy(),
+                );
+            }
             self.preview = Some((stamp, rgb, luma));
             self.embedding = None;
             self.encodings.clear();
@@ -1047,6 +1111,22 @@ fn display(
     kind: greycard_render::finish::Source,
     long_edge: Option<u32>,
 ) -> Rgb8 {
+    display_sized(
+        image,
+        edit,
+        kind,
+        long_edge,
+        (image.width as u32, image.height as u32),
+    )
+}
+
+fn display_sized(
+    image: &WorkingImage,
+    edit: &Edit,
+    kind: greycard_render::finish::Source,
+    long_edge: Option<u32>,
+    source: (u32, u32),
+) -> Rgb8 {
     let mut edit = edit.clone();
     edit.adjustments.clear();
     edit.geometry = Default::default();
@@ -1060,14 +1140,16 @@ fn display(
         // The models see the picture as it is, not sharpened for a
         // screen.
         sharpen: greycard_render::export::Sharpen::Off,
+        model_input: true,
         ..Default::default()
     };
-    let source = (image.width as u32, image.height as u32);
     // No guide plane: the models see a picture the tone equalizer's
     // shifts read the pixel's own luminance for, as they did before
     // the tone equalizer. What a mask is drawn around takes no stop.
-    let rendered = greycard_render::export::render(
+    let rendered = greycard_render::export::render_framed(
         image,
+        source.0 as f32,
+        source.0 as f32,
         &edit,
         &greycard_edit_io::Stores::user(),
         source,

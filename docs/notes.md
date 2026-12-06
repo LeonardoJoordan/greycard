@@ -780,3 +780,4 @@ in its section; the roadmap and the changelog only point at it.
 - [§766. A grey look, past its cube](notes/766-a-grey-look-past-its-cube.md) (2026-11-28)
 - [§767. A share that stops answering, mid-pass](notes/767-a-share-that-stops-answering-mid-pass.md) (2026-11-28)
 - [§768. An ARM64 Linux leg](notes/768-an-arm64-linux-leg.md) (2026-11-28)
+- [§769. The finish skips what does nothing](notes/769-the-finish-skips-what-does-nothing.md) (2026-12-06)

@@ -537,6 +537,13 @@ pub struct Settings {
     /// nothing. Not the sheet's: the settings' or the command line's,
     /// laid on by the caller.
     pub rights: Rights,
+    /// A render a learned model reads: the picture the models have
+    /// always been shown, bit for bit, the straight curves' round trip
+    /// through their encoding kept rather than skipped
+    /// ([`greycard_edit::curve::CurveLut::identity`]). A model's mask
+    /// answers that round trip's last bit where it is unsure of an
+    /// edge, so a mask made now is the one made before it was skipped.
+    pub model_input: bool,
 }
 
 impl Default for Settings {
@@ -552,6 +559,7 @@ impl Default for Settings {
             border: None,
             watermark: None,
             rights: Rights::default(),
+            model_input: false,
         }
     }
 }
@@ -857,8 +865,11 @@ fn finish_framed<T: Copy + Default + Send, const N: usize>(
         }
         None => image,
     };
-    let global = finish::Baked::global(edit, kind)
+    let mut global = finish::Baked::global(edit, kind)
         .with_profile_tone(crate::profile_tone::ProfileTone::of(edit, loader));
+    if settings.model_input {
+        global.curves.identity = false;
+    }
     let stops = kind.baseline(&edit.light) + edit.light.exposure;
     let (sw, sh) = (source.0 as f32, source.1 as f32);
     let locals: Vec<finish::Local> = edit
@@ -1159,7 +1170,7 @@ pub fn reduced_frame(
 
 /// The size [`fit`] takes a picture of this size to, or none when it
 /// already fits.
-pub(crate) fn fit_size(width: usize, height: usize, long_edge: Option<u32>) -> Option<(u32, u32)> {
+pub fn fit_size(width: usize, height: usize, long_edge: Option<u32>) -> Option<(u32, u32)> {
     let long = width.max(height) as u32;
     let edge = long_edge?;
     if edge >= long {
@@ -1292,6 +1303,20 @@ pub fn write(
     source: Option<&RawMetadata>,
     origin: &Origin,
 ) -> Result<()> {
+    write_with(rendered, settings, path, source, origin, |path, bytes| {
+        std::fs::write(path, bytes)
+    })
+}
+
+/// Encode the export and hand its bytes to the caller's file writer.
+pub fn write_with(
+    rendered: &Rendered,
+    settings: &Settings,
+    path: &Path,
+    source: Option<&RawMetadata>,
+    origin: &Origin,
+    write_bytes: impl FnOnce(&Path, &[u8]) -> std::io::Result<()>,
+) -> Result<()> {
     use image::codecs::{jpeg::JpegEncoder, png::PngEncoder};
     use image::{ExtendedColorType, ImageEncoder};
     // A grey space's picture is one channel and a color space's three;
@@ -1422,7 +1447,7 @@ pub fn write(
     if !matches!(tags, Tags::Nothing) && matches!(settings.format, Format::Jpeg | Format::Png) {
         bytes = exif::with_packet(bytes, |limit| packet(limit).unwrap_or_default());
     }
-    std::fs::write(path, &bytes).with_context(|| format!("writing {}", path.display()))?;
+    write_bytes(path, &bytes).with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }
 

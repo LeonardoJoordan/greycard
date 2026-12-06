@@ -54,6 +54,7 @@ mod sidecar;
 mod sparse;
 #[cfg(test)]
 mod testing;
+pub mod workspace;
 
 pub use bw::BlackWhite;
 pub use camera::Camera;

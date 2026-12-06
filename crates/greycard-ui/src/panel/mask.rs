@@ -1487,7 +1487,7 @@ pub(crate) fn install(app: &App, state: &Rc<Shared>, worker: &Rc<Worker>) {
             app.set_component(0);
             show_edit(&st, &st.develop.edit, &app, st.develop.target);
             let edit = st.develop.edit.clone();
-            crate::panel::edit::save_edit(&mut st, edit);
+            crate::panel::edit::save_user_edit(&mut st, &app, edit);
             crate::panel::history::show_history(&st, &app);
             drop(st);
             app.invoke_view_changed();

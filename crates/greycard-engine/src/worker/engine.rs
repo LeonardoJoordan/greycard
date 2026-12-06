@@ -160,6 +160,7 @@ pub(super) fn run(
     // open file's own `ai` holds (its masks, its fills) is for it, and
     // a set run past it must not take that away.
     let mut set_ai: Option<Ai> = None;
+    let mut export_pipeline: Option<super::export_pipeline::Pipeline> = None;
     // Sets whose frames met a short the card did not recover from: their
     // later frames ask the card once, not three times.
     let mut short_sets = ShortSets::default();
@@ -418,6 +419,7 @@ pub(super) fn run(
                 // Not while a frame is open in the editor: a decode and
                 // a model run beside the develop the user waits on.
                 if !edited.any_open()
+                    && !edited.develops_deferred()
                     && let Some(frame) = q.masks_for.pop_front()
                 {
                     break Job::MasksFor(frame);
@@ -451,7 +453,11 @@ pub(super) fn run(
                     frame_open: edited.any_open(),
                     device_lost: q.gpu_lost.is_some(),
                 };
-                let due = prefetch::due(&mut q.neighbors, &mut depth_said, &now);
+                let due = if edited.develops_deferred() {
+                    Due::Nothing
+                } else {
+                    prefetch::due(&mut q.neighbors, &mut depth_said, &now)
+                };
                 prefetch::settle_reservation(&due, &edited, wake);
                 match due {
                     Due::Fetch(n) => {
@@ -618,6 +624,13 @@ pub(super) fn run(
             q.doing = Some((job.kind(), Instant::now()));
             job
         };
+        if export_pipeline.as_ref().is_some_and(|pipeline| {
+            built.is_some()
+                || device.is_some()
+                || !matches!(&job, Job::ExportFrame { set, .. } if pipeline.serves(set, lenses.as_ref()))
+        }) {
+            export_pipeline = None;
+        }
         // No caller hands over both; a device waiting beside a context
         // would be dropped unseen.
         if built.is_some() && device.is_some() {
@@ -964,6 +977,59 @@ pub(super) fn run(
                             });
                         }
                         let start = Instant::now();
+                        if export_pipeline.is_none()
+                            && set.total > 1
+                            && set.settings.format == greycard_render::export::Format::Jpeg
+                            && crate::memory::Gpu::of(gpu.as_ref()) == crate::memory::Gpu::Discrete
+                            && set_ai.is_none()
+                            && !masks_ai.as_ref().is_some_and(Ai::has_card_subject)
+                            && !people_ai.as_ref().is_some_and(Ai::has_card_subject)
+                            && super::export_pipeline::eligible(&frame, opened_path.as_deref())
+                        {
+                            let _pipeline = crate::export_diagnostics::span(
+                                "initialize_parallel_export",
+                                Some(&frame.source),
+                            );
+                            export_pipeline = super::export_pipeline::Pipeline::new(
+                                set.clone(),
+                                &mut ai,
+                                lenses.clone(),
+                                gpu.as_ref(),
+                            );
+                        }
+                        if let Some(pipeline) = &mut export_pipeline {
+                            let _waiting = crate::export_diagnostics::span(
+                                "await_rendered_frame",
+                                Some(&frame.source),
+                            );
+                            if let Some((start, edit, unwritten)) = pipeline.render(
+                                index,
+                                &frame,
+                                lock,
+                                opened_path.as_deref(),
+                                &deliver,
+                            ) {
+                                rendered = edit;
+                                return Made::Write {
+                                    unwritten: Box::new(unwritten.at(path.clone())),
+                                    path,
+                                    start,
+                                    note,
+                                    left_out: Vec::new(),
+                                };
+                            }
+                            if set.is_canceled() {
+                                return Made::Done(crate::queue::Done::Canceled);
+                            }
+                            // Finish any speculative work and release its
+                            // session before the normal path can load a model.
+                            crate::export_diagnostics::event("parallel_export_fallback", || {
+                                serde_json::json!({
+                                    "photo": frame.source.file_name().map(|name| name.to_string_lossy()),
+                                })
+                            });
+                            export_pipeline = None;
+                        }
                         // The frame on screen is the open file: walked from
                         // what the window's walks kept, which it leaves as
                         // they were. Any other is opened and developed on
@@ -1008,6 +1074,8 @@ pub(super) fn run(
                                 &deliver,
                                 &set.settings,
                                 &path,
+                                set.exposure_at(index),
+                                set.reviews_focus(),
                             );
                             other.lend_parts(&mut ai);
                             written.map(|(edit, unwritten, left_out)| {
@@ -1134,6 +1202,7 @@ pub(super) fn run(
             if finished {
                 // The set's own models go with it.
                 set_ai = None;
+                export_pipeline = None;
             }
             let owed = super::writer::Owed {
                 set,
@@ -1181,14 +1250,57 @@ pub(super) fn run(
                             (held + reserve) >> 20
                         );
                     }
-                    let work: super::writer::Work = Box::new(move || match unwritten.write() {
-                        Ok(()) => crate::queue::Done::Exported {
-                            path,
-                            seconds: start.elapsed().as_secs_f64(),
-                            note,
-                            left_out,
-                        },
-                        Err(message) => crate::queue::Done::Failed { message },
+                    let exposure = owed.set.exposure.clone();
+                    let selection = owed.set.selection.clone();
+                    let source = selection.as_ref().map(|_| owed.source.clone());
+                    let work: super::writer::Work = Box::new(move || {
+                        let mut path = path;
+                        let mut unwritten = unwritten;
+                        let mut review = false;
+                        if let Some((selection, source)) =
+                            selection.as_deref().zip(source.as_deref())
+                            && let Some(reading) = unwritten.focus
+                            && selection.review(source, reading)
+                        {
+                            use crate::export_selection::FOCUS_REVIEW;
+                            match selection.reserve_review(&path) {
+                                Ok(destination) => {
+                                    path = destination;
+                                    unwritten.set_path(path.clone());
+                                    review = true;
+                                }
+                                Err(error) => selection.record_error(FOCUS_REVIEW, &path, &error),
+                            }
+                        }
+                        match unwritten.write() {
+                            Ok(()) => {
+                                if let Some(exposure) =
+                                    exposure.filter(|_| unwritten.review_exposure)
+                                {
+                                    exposure.record_review();
+                                }
+                                if let Some((selection, source)) =
+                                    selection.as_deref().zip(source.as_deref())
+                                {
+                                    if review {
+                                        selection.record_review();
+                                    }
+                                    selection.copy_highlight(source, &path);
+                                }
+                                crate::queue::Done::Exported {
+                                    path,
+                                    seconds: start.elapsed().as_secs_f64(),
+                                    note: note.filter(|_| !review),
+                                    left_out,
+                                }
+                            }
+                            Err(message) => {
+                                if review {
+                                    let _ = std::fs::remove_file(&path);
+                                }
+                                crate::queue::Done::Failed { message }
+                            }
+                        }
                     });
                     writer.hand(owed, work, &deliver, beside);
                 }

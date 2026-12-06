@@ -6,6 +6,34 @@ use slint::Model;
 
 use super::*;
 
+#[test]
+fn a_recursive_folder_open_keeps_its_scope_when_refreshed() {
+    let dir = scratch("recursive-folder-open");
+    let nested = dir.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let first = frames(&dir, &["a.tif"]);
+    let other = frames(&nested, &["b.tif"]);
+    let app = window(0);
+    let (state, worker) = state_for(&app, Vec::new());
+    open_listing(
+        &state,
+        &app,
+        &worker,
+        Listing::FolderWithSubfolders(dir.clone()),
+        Select::Row(0),
+    );
+    assert_eq!(land_all(&state, &app, &worker), 1);
+    assert_eq!(state.borrow().files, [first[0].clone(), other[0].clone()]);
+
+    let added = frames(&nested, &["c.tif"]);
+    assert!(refresh_view(&state, &app, &worker));
+    assert_eq!(land_all(&state, &app, &worker), 1);
+    let now = &state.borrow().files;
+    assert_eq!(now.len(), 3);
+    assert!(now.contains(&added[0]));
+    crate::testing::remove_dir_retry(&dir);
+}
+
 /// The review's round trip: a folder under a root locked, and the
 /// watcher's pass over that folder fails outright (an error, and a
 /// report that says nothing); then unlocked, and the pass over it

@@ -355,7 +355,8 @@ pub(crate) fn reset_on_screen(st: &mut State, app: &App, worker: &Worker, name: 
         );
         reset.geometry = crate::panel::crop::read_geometry(app);
     }
-    if !st.line_mut(c).is_some_and(|mut line| line.record(reset)) {
+    super::batch_edit::remember(st, app);
+    if !super::edit::record_edited(st, c, reset) {
         return;
     }
     tracing::info!("section reset: {name}");
