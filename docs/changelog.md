@@ -32,6 +32,11 @@ design note behind it.
 
 ### Speed
 
+- On Linux with an NVIDIA card, an export's Subject and Background
+  masks run on TensorRT when ONNX Runtime's NVIDIA build is in
+  `~/.local/share/greycard/nvidia`: a mask in 28 ms instead of 286 on
+  an RTX 5070, and the card at a third of the power
+  ([§771](https://github.com/jessolmstead/greycard/blob/master/docs/notes/771-the-export-subject-on-tensorrt.md)).
 - An open frame takes less of the GPU's memory: about 400 MB less at
   102 megapixels, and 1.2 GB less with Clarity and Dehaze on
   ([§758](https://github.com/jessolmstead/greycard/blob/master/docs/notes/758-a-picture-on-the-device-as-three-planes.md)).

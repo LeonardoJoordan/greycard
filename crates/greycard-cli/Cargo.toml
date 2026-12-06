@@ -45,6 +45,12 @@ greycard-library = { path = "../greycard-library", features = ["fixtures"] }
 # The off-card record's seam: no test reads the user's store.
 greycard-ai = { path = "../greycard-ai", features = ["testing"] }
 
+# The export worker runs the Subject on TensorRT where ONNX Runtime's
+# NVIDIA build is on the machine (§771): registration code only, offered
+# only under that library.
+[target.'cfg(target_os = "linux")'.dependencies]
+greycard-ai = { path = "../greycard-ai", features = ["tensorrt"] }
+
 [features]
 # Nikon High Efficiency raws; off by default, see greycard-core.
 nikon-he = ["greycard-core/nikon-he"]

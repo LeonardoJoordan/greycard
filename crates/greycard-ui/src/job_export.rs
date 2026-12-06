@@ -670,8 +670,37 @@ fn export_worker(program: &Path, dir: &Path, cpu_ops: bool) -> std::io::Result<C
             tr!("Optimized export worker missing. Build greycard-cli in release mode."),
         ));
     };
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("GREYCARD_ORT_DYLIB").is_none()
+        && let Some(dir) = nvidia_runtime()
+    {
+        let mut path = std::ffi::OsString::from(&dir);
+        if let Some(old) = std::env::var_os("LD_LIBRARY_PATH").filter(|p| !p.is_empty()) {
+            path.push(":");
+            path.push(old);
+        }
+        command
+            .env("GREYCARD_ORT_DYLIB", dir.join("libonnxruntime.so"))
+            .env("LD_LIBRARY_PATH", path);
+    }
     command.stdin(Stdio::null());
     Ok(command)
+}
+
+/// ONNX Runtime's NVIDIA build, when it is on this machine: the folder
+/// `GREYCARD_NVIDIA_RUNTIME` names, else `nvidia` in greycard's data
+/// folder (`~/.local/share/greycard/nvidia`), holding Microsoft's
+/// library as `libonnxruntime.so`, its CUDA and TensorRT providers,
+/// and the CUDA, cuDNN and TensorRT libraries they load (§771). The
+/// export worker alone is pointed at it, on the loader's path, and its
+/// Subject runs on TensorRT; the window keeps greycard's own library
+/// and WebGPU. The folder moved away is the way back.
+#[cfg(target_os = "linux")]
+fn nvidia_runtime() -> Option<PathBuf> {
+    let dir = std::env::var_os("GREYCARD_NVIDIA_RUNTIME")
+        .map(PathBuf::from)
+        .or_else(|| dirs::data_dir().map(|d| d.join("greycard").join("nvidia")))?;
+    dir.join("libonnxruntime.so").is_file().then_some(dir)
 }
 
 slint::slint! {

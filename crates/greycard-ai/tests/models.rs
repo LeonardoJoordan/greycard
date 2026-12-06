@@ -172,6 +172,42 @@ fn the_webgpu_rewrite_answers_as_the_original() {
     assert!(flips < 2e-3, "{flips} of the pixels change sides");
 }
 
+/// The rewrite on TensorRT, under ONNX Runtime's NVIDIA build (named
+/// by `GREYCARD_ORT_DYLIB`, its CUDA libraries on the loader's path),
+/// against the original on the CPU: within what fp16 on the card moves
+/// an edge, as on WebGPU. Where TensorRT is not offered, nothing is
+/// compared. The engine is compiled on the first run (minutes) and kept
+/// beside the model.
+#[test]
+#[ignore]
+fn the_subject_on_tensorrt_answers_as_the_cpu() {
+    let Some(store) = store() else { return };
+    if !Provider::available().contains(&Provider::TensorRt) {
+        println!("no TensorRT here (ONNX Runtime's NVIDIA build is not the one loaded)");
+        return;
+    }
+    let picture = subject_picture();
+    let (cpu, _) = subject_matte(&store, &SUBJECT_WEBGPU, &[Provider::Cpu], &picture);
+    let (gpu, provider) = subject_matte(
+        &store,
+        &SUBJECT_WEBGPU,
+        &[Provider::TensorRt, Provider::Cuda],
+        &picture,
+    );
+    assert_eq!(provider, Provider::TensorRt);
+    let (max, mean, flips) = matte_difference(&cpu, &gpu);
+    println!(
+        "the rewrite on the CPU against TensorRT: max {max:.3}, mean {mean:.2e}, \
+         {:.3}% of pixels across one half",
+        flips * 100.0
+    );
+    // Measured on eight frames of a football match, against WebGPU's
+    // on the same: TensorRT the nearer on every one, at most 0.09%
+    // across where WebGPU had 0.41%.
+    assert!(mean < 3e-3, "mean difference {mean}");
+    assert!(flips < 2e-3, "{flips} of the pixels change sides");
+}
+
 #[test]
 #[ignore]
 fn sam_masks_the_disc_from_a_click_or_a_box() {

@@ -216,8 +216,9 @@ impl ExportSubject {
                     return Err("the card is short of room for Subject".into());
                 }
                 let loaded =
-                    Subject::load_model(store, &greycard_ai::SUBJECT_WEBGPU, &[Provider::WebGpu])
+                    Subject::load_model(store, &greycard_ai::SUBJECT_WEBGPU, &export_providers())
                         .map_err(|e| e.to_string())?;
+                tracing::info!("export Subject: running on {}", loaded.provider().name());
                 session.insert(loaded)
             }
         };
@@ -241,6 +242,19 @@ impl ExportSubject {
                 .to_string_lossy(),
         );
         Ok(matte)
+    }
+}
+
+/// Where the export's Subject runs: TensorRT, CUDA under it, where
+/// ONNX Runtime's NVIDIA build is the one loaded (the export worker is
+/// pointed at it when it is on the machine); WebGPU otherwise. The
+/// model is the WebGPU rewrite either way: the same function, and on
+/// TensorRT nearer the CPU's answer than on WebGPU (§771).
+fn export_providers() -> Vec<Provider> {
+    if Provider::TensorRt.is_available() {
+        vec![Provider::TensorRt, Provider::Cuda]
+    } else {
+        vec![Provider::WebGpu]
     }
 }
 

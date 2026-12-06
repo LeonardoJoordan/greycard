@@ -38,8 +38,8 @@
 //! ([`cpu_only`]).
 
 use std::borrow::Cow;
-use std::path::Path;
-use std::sync::{OnceLock, RwLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use ort::session::Session;
 use ort::session::builder::{GraphOptimizationLevel, SessionBuilder};
@@ -66,8 +66,14 @@ pub use dylib::{FETCH_RUNTIME, LIBRARY, SHIPS, Unavailable, processor_name};
 /// An execution provider, in the order they are tried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Provider {
+    /// NVIDIA's TensorRT, with CUDA under it for whatever TensorRT
+    /// leaves (`Provider::beside`); only in a build with the `tensorrt`
+    /// feature, and only under ONNX Runtime's NVIDIA build
+    /// ([`nvidia_library`]). Each graph is compiled for the card on its
+    /// first load and the engine kept beside the model (`tensorrt/`).
+    TensorRt,
     /// NVIDIA through CUDA and cuDNN; only in a build with the `cuda`
-    /// feature, and only when the libraries are on the system.
+    /// feature, and only under ONNX Runtime's NVIDIA build.
     Cuda,
     /// Apple's Core ML on macOS, which puts each op on the Neural
     /// Engine, the GPU, or the CPU; only in a build with the `coreml`
@@ -82,6 +88,8 @@ impl Provider {
     /// Every provider this build can offer, fastest first.
     pub fn all() -> Vec<Provider> {
         [
+            #[cfg(feature = "tensorrt")]
+            Provider::TensorRt,
             #[cfg(feature = "cuda")]
             Provider::Cuda,
             // Before WebGPU, but not on trust: `open` times the two
@@ -108,14 +116,19 @@ impl Provider {
     /// run greycard's own or there is none, offers the CPU alone: it
     /// carries no other provider, and trying one would only fail a
     /// session build each time a model is opened.
+    ///
+    /// The library is one of two kinds, and each carries what the other
+    /// lacks: greycard's own has WebGPU and no NVIDIA provider, and
+    /// Microsoft's NVIDIA build ([`nvidia_library`]) has TensorRT and
+    /// CUDA and no WebGPU. Only the kind loaded is offered.
     pub fn available() -> Vec<Provider> {
-        if status().is_err() {
+        let Ok(library) = status() else {
             return Vec::new();
-        }
+        };
         if cpu_only() {
             return vec![Provider::Cpu];
         }
-        Self::all()
+        for_library(Self::all(), nvidia_library(library))
     }
 
     /// `given` less Core ML, for a model that stays off it: Core ML is
@@ -138,6 +151,7 @@ impl Provider {
 
     pub fn name(self) -> &'static str {
         match self {
+            Provider::TensorRt => "TensorRT",
             Provider::Cuda => "CUDA",
             Provider::CoreMl => "CoreML",
             Provider::WebGpu => "WebGPU",
@@ -170,6 +184,8 @@ impl Provider {
         fixed: &[(&str, i64)],
     ) -> Option<ort::ep::ExecutionProviderDispatch> {
         match self {
+            #[cfg(feature = "tensorrt")]
+            Provider::TensorRt => Some(tensorrt(path)),
             #[cfg(feature = "cuda")]
             Provider::Cuda => Some(ort::ep::CUDA::default().build().error_on_failure()),
             #[cfg(all(feature = "coreml", target_os = "macos"))]
@@ -196,6 +212,17 @@ impl Provider {
         }
     }
 
+    /// The provider registered after this one in the same session, for
+    /// the nodes this one leaves: CUDA under TensorRT, so what TensorRT
+    /// will not take stays on the card rather than going to the CPU.
+    fn beside(self) -> Option<ort::ep::ExecutionProviderDispatch> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Provider::TensorRt => Some(ort::ep::CUDA::default().build().error_on_failure()),
+            _ => None,
+        }
+    }
+
     /// The adapter this provider would run on, named well enough to
     /// tell it apart from another one, or `None` when there is
     /// nothing to remember it by: CPU is not a piece of hardware that
@@ -206,9 +233,9 @@ impl Provider {
     fn adapter_identity(self) -> Option<String> {
         match self {
             #[cfg(feature = "cuda")]
-            Provider::Cuda => cuda_adapter_identity(),
+            Provider::Cuda | Provider::TensorRt => cuda_adapter_identity(),
             #[cfg(not(feature = "cuda"))]
-            Provider::Cuda => None,
+            Provider::Cuda | Provider::TensorRt => None,
             #[cfg(all(feature = "coreml", target_os = "macos"))]
             Provider::CoreMl => coreml_machine_identity(),
             #[cfg(not(all(feature = "coreml", target_os = "macos")))]
@@ -898,6 +925,68 @@ fn cuda_adapter_identity() -> Option<String> {
             (!line.is_empty()).then(|| line.to_string())
         })
         .clone()
+}
+
+/// The providers of `all` that a library of its kind carries: under
+/// ONNX Runtime's NVIDIA build TensorRT and CUDA and no WebGPU, under
+/// any other the reverse ([`Provider::available`]).
+fn for_library(all: Vec<Provider>, nvidia: bool) -> Vec<Provider> {
+    all.into_iter()
+        .filter(|p| match p {
+            Provider::TensorRt | Provider::Cuda => nvidia,
+            Provider::WebGpu => !nvidia,
+            Provider::CoreMl | Provider::Cpu => true,
+        })
+        .collect()
+}
+
+/// The CUDA provider's own library, which ONNX Runtime's NVIDIA build
+/// keeps beside its own and loads when the provider is registered.
+#[cfg(windows)]
+const CUDA_PROVIDER: &str = "onnxruntime_providers_cuda.dll";
+#[cfg(not(windows))]
+const CUDA_PROVIDER: &str = "libonnxruntime_providers_cuda.so";
+
+/// Whether `library` is ONNX Runtime's NVIDIA build (Microsoft's, which
+/// keeps its CUDA provider beside it), asked of the disk once for each
+/// library the process settles on: [`Provider::available`] is asked on
+/// the window's render path.
+pub fn nvidia_library(library: &Path) -> bool {
+    static SEEN: Mutex<Option<(PathBuf, bool)>> = Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((path, nvidia)) = seen.as_ref()
+        && path == library
+    {
+        return *nvidia;
+    }
+    let nvidia = library
+        .parent()
+        .is_some_and(|dir| dir.join(CUDA_PROVIDER).is_file());
+    *seen = Some((library.to_path_buf(), nvidia));
+    nvidia
+}
+
+/// TensorRT as greycard asks for it: fp16 where the graph allows, and
+/// the engine and the timing cache kept in `tensorrt/` beside the model
+/// (`path`), since compiling the graph for the card takes minutes on
+/// its first load (BiRefNet lite at 1024 on an RTX 5070: 252 s) and the
+/// engine read back takes seconds. ONNX Runtime names each engine by
+/// the graph, the precision and the card's compute capability, so a
+/// new card or driver makes its own beside the old.
+#[cfg(feature = "tensorrt")]
+fn tensorrt(path: &Path) -> ort::ep::ExecutionProviderDispatch {
+    let mut ep = ort::ep::TensorRT::default().with_fp16(true);
+    if let Some(dir) = path.parent().map(|d| d.join("tensorrt"))
+        && std::fs::create_dir_all(&dir).is_ok()
+    {
+        let dir = dir.to_string_lossy().into_owned();
+        ep = ep
+            .with_engine_cache(true)
+            .with_engine_cache_path(&dir)
+            .with_timing_cache(true)
+            .with_timing_cache_path(&dir);
+    }
+    ep.build().error_on_failure()
 }
 
 /// What names the model file a session is opened from, for the
@@ -1743,9 +1832,10 @@ fn build_session(
     // A provider that will not register fails here, once, and is not
     // retried: only the build is.
     let registered = |builder: SessionBuilder| -> ort::Result<SessionBuilder> {
-        Ok(match provider.dispatch(path, fixed) {
-            Some(ep) => builder.with_execution_providers([ep])?,
-            None => builder,
+        Ok(match (provider.dispatch(path, fixed), provider.beside()) {
+            (Some(ep), Some(next)) => builder.with_execution_providers([ep, next])?,
+            (Some(ep), None) => builder.with_execution_providers([ep])?,
+            (None, _) => builder,
         })
     };
     let table = weights.files();
@@ -1986,6 +2076,36 @@ mod tests {
             cfg!(feature = "webgpu") && !without
         );
         assert_eq!(Provider::all().last(), Some(&Provider::Cpu));
+    }
+
+    /// Each kind of library is offered what it carries: the NVIDIA
+    /// build TensorRT and CUDA, never WebGPU, which it has not got;
+    /// greycard's own WebGPU, never the NVIDIA two, whose sessions it
+    /// would only fail. The order and the CPU at the end are kept.
+    #[test]
+    fn each_library_is_offered_what_it_carries() {
+        use Provider::*;
+        let all = vec![TensorRt, Cuda, CoreMl, WebGpu, Cpu];
+        assert_eq!(
+            for_library(all.clone(), true),
+            [TensorRt, Cuda, CoreMl, Cpu]
+        );
+        assert_eq!(for_library(all, false), [CoreMl, WebGpu, Cpu]);
+    }
+
+    /// A library is the NVIDIA build when its CUDA provider is beside
+    /// it, and asked again for another library.
+    #[test]
+    fn the_nvidia_build_is_known_by_its_cuda_provider() {
+        let dir = std::env::temp_dir().join(format!("greycard-nvidia-{}", std::process::id()));
+        let (gpu, own) = (dir.join("gpu"), dir.join("own"));
+        std::fs::create_dir_all(&gpu).unwrap();
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(gpu.join(CUDA_PROVIDER), b"").unwrap();
+        assert!(nvidia_library(&gpu.join("libonnxruntime.so.1.28.0")));
+        assert!(!nvidia_library(&own.join("libonnxruntime.so")));
+        assert!(nvidia_library(&gpu.join("libonnxruntime.so.1.28.0")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A file's Core ML compile is kept apart from another file's, and

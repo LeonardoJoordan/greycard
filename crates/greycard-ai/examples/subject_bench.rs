@@ -1,5 +1,5 @@
 //! Time the Subject model on one picture, on one provider, warm:
-//! `subject_bench MODEL.onnx cpu|webgpu IMAGE [RUNS] [MATTE.f32]`.
+//! `subject_bench MODEL.onnx cpu|webgpu|cuda|tensorrt IMAGE [RUNS] [MATTE.f32]`.
 //!
 //! The picture is read with the `image` crate and handed to the model
 //! as the editor hands it the preview (squashed to 1024², ImageNet
@@ -31,7 +31,9 @@ use ort::value::Tensor;
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 4 {
-        eprintln!("usage: subject_bench MODEL.onnx cpu|webgpu IMAGE [RUNS] [MATTE.f32]");
+        eprintln!(
+            "usage: subject_bench MODEL.onnx cpu|webgpu|cuda|tensorrt IMAGE [RUNS] [MATTE.f32]"
+        );
         std::process::exit(2);
     }
     let (path, provider, picture) = (&a[1], a[2].as_str(), &a[3]);
@@ -77,6 +79,32 @@ fn main() {
             }
             b = b
                 .with_execution_providers([ort::ep::WebGPU::default().build().error_on_failure()])
+                .unwrap();
+        }
+        // ONNX Runtime's GPU build (Microsoft's, for CUDA 13) through
+        // ORT_DYLIB_PATH, with its CUDA and cuDNN beside it on
+        // LD_LIBRARY_PATH; `--features cuda,tensorrt`.
+        #[cfg(feature = "cuda")]
+        "cuda" => {
+            b = b
+                .with_execution_providers([ort::ep::CUDA::default().build().error_on_failure()])
+                .unwrap();
+        }
+        #[cfg(feature = "tensorrt")]
+        "tensorrt" => {
+            let cache = std::env::var("BENCH_TRT_CACHE").unwrap_or_else(|_| "trt-cache".into());
+            b = b
+                .with_execution_providers([
+                    ort::ep::TensorRT::default()
+                        .with_fp16(true)
+                        .with_engine_cache(true)
+                        .with_engine_cache_path(&cache)
+                        .with_timing_cache(true)
+                        .with_timing_cache_path(&cache)
+                        .build()
+                        .error_on_failure(),
+                    ort::ep::CUDA::default().build().error_on_failure(),
+                ])
                 .unwrap();
         }
         other => panic!("no provider {other}"),
