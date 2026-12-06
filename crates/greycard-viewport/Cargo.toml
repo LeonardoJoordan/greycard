@@ -30,14 +30,15 @@ image.workspace = true
 # A picture past the device's textures reduced to fit, a row each.
 rayon.workspace = true
 tracing.workspace = true
-# The test device of `testing`, for the window's tests too.
-pollster = { workspace = true, optional = true }
+# The test device of `testing`, for the window's tests too, and the
+# export's finish waiting on its error scopes (`export`).
+pollster.workspace = true
 
 [features]
 # The scopes' test pictures and a test device, which the window's
 # tests of their drawing share with these. Turned on by greycard-ui's
 # dev-dependency only.
-testing = ["dep:pollster"]
+testing = []
 
 [dev-dependencies]
 # The shader compiler wgpu already carries, so `cargo test` parses

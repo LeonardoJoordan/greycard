@@ -40,6 +40,7 @@ pub(super) fn export_open(
         developed: crate::memory::pixels(&f.walked().facts(turn)),
         review_exposure: false,
         focus: None,
+        encoded: None,
     };
     Ok((unwritten, left_out))
 }
@@ -68,7 +69,7 @@ pub(super) fn render_open(
         gpu,
     )?;
     drop(kept);
-    let rendered = timed_finish(&image, edit, &finish, settings)?;
+    let rendered = timed_finish(None, &image, edit, &finish, settings)?;
     left_out.extend(lens_left_out(input, edit, lenses));
     Ok((rendered, left_out))
 }
@@ -100,6 +101,10 @@ pub(super) struct Unwritten {
     developed: u64,
     pub(super) review_exposure: bool,
     pub(super) focus: Option<crate::export_selection::Reading>,
+    /// The file already encoded, where the frame was
+    /// ([`Self::encode_ahead`]): the writer has only to write it, and
+    /// the pixels are let go of.
+    encoded: Option<Vec<u8>>,
 }
 
 impl Unwritten {
@@ -113,9 +118,32 @@ impl Unwritten {
         self.written.path = path;
     }
 
-    /// The file encoded and written.
+    /// The file encoded and written; written alone where it was
+    /// encoded ahead.
     pub fn write(&self) -> Result<(), String> {
-        write_rendered(&self.rendered, &self.edit, &self.written, self.lens.clone())
+        match &self.encoded {
+            Some(bytes) => {
+                let _write = diagnostics::span("encode_and_write", self.written.source.as_deref());
+                write_file(&self.written.path, bytes)
+            }
+            None => write_rendered(&self.rendered, &self.edit, &self.written, self.lens.clone()),
+        }
+    }
+
+    /// The file encoded now, on the caller's thread, so that frames
+    /// made side by side are encoded side by side and the writer, which
+    /// writes them in order one at a time, has only to write each; the
+    /// pixels are let go of. Nothing of the file hangs on its name,
+    /// which the set resolves later ([`Self::at`]). A failed encode is
+    /// left to the writer, which fails the frame in its words.
+    pub(super) fn encode_ahead(&mut self) {
+        let _encode = diagnostics::span("encode_ahead", self.written.source.as_deref());
+        if let Ok(bytes) =
+            encode_rendered(&self.rendered, &self.edit, &self.written, self.lens.clone())
+        {
+            self.encoded = Some(bytes);
+            self.rendered.pixels = greycard_render::export::Pixels::Eight(Vec::new());
+        }
     }
 
     /// The frame's own pixels, as developed: what the develop of a
@@ -128,6 +156,9 @@ impl Unwritten {
     /// encoded in memory before it goes to the disk
     /// ([`encoded_reckoning`]).
     pub fn held(&self) -> u64 {
+        if let Some(bytes) = &self.encoded {
+            return bytes.len() as u64;
+        }
         let pixels = match &self.rendered.pixels {
             greycard_render::export::Pixels::Eight(p) => p.len() as u64,
             greycard_render::export::Pixels::Sixteen(p) => 2 * p.len() as u64,
@@ -218,6 +249,7 @@ pub(super) fn export_other(
         cache,
         lenses,
         gpu,
+        None,
         deliver,
         settings,
         path,
@@ -229,10 +261,12 @@ pub(super) fn export_other(
 /// Try the same export with the set's shared Subject session. A frame
 /// that needs the engine's GPU context or its retry path is left to the
 /// ordinary export worker.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn export_pipelined(
     frame: &crate::queue::Frame,
     file: &super::shelf::FileKey,
     subject: Arc<crate::ai::ExportSubject>,
+    finisher: Option<&crate::finish::GpuFinish>,
     lenses: Option<&greycard_lens::Database>,
     deliver: &Deliver,
     settings: &greycard_render::export::Settings,
@@ -270,6 +304,7 @@ pub(super) fn export_pipelined(
         None,
         lenses,
         &mut None,
+        finisher,
         deliver,
         settings,
         &frame.out,
@@ -277,6 +312,10 @@ pub(super) fn export_pipelined(
         review_focus,
     )
     .ok()?;
+    let mut unwritten = unwritten;
+    if left_out.is_empty() {
+        unwritten.encode_ahead();
+    }
     left_out.is_empty().then_some((edit, unwritten))
 }
 
@@ -288,6 +327,7 @@ fn export_decoded(
     cache: Option<&greycard_ai::DenoiseCache>,
     lenses: Option<&greycard_lens::Database>,
     gpu: &mut Option<greycard_gpu::Context>,
+    finisher: Option<&crate::finish::GpuFinish>,
     deliver: &Deliver,
     settings: &greycard_render::export::Settings,
     path: &std::path::Path,
@@ -357,7 +397,7 @@ fn export_decoded(
     }
     let rendered = {
         let _finish = diagnostics::span("finish_pixels", Some(&frame.source));
-        timed_finish(&image, &render_edit, &finish, settings)?
+        timed_finish(finisher, &image, &render_edit, &finish, settings)?
     };
     let unwritten = Unwritten {
         rendered,
@@ -373,6 +413,7 @@ fn export_decoded(
         developed,
         review_exposure,
         focus,
+        encoded: None,
     };
     Ok((edit, unwritten, left_out))
 }
@@ -395,7 +436,7 @@ pub(super) fn walk_export(
 ) -> Result<(greycard_render::export::Rendered, Vec<String>), String> {
     let (image, finish, left_out) =
         develop_export(input, edit, turn, models, lenses, gpu, settings)?;
-    let rendered = timed_finish(&image, edit, &finish, settings)?;
+    let rendered = timed_finish(None, &image, edit, &finish, settings)?;
     Ok((rendered, left_out))
 }
 
@@ -422,16 +463,18 @@ fn develop_export(
     Ok((image, finish, left_out))
 }
 
-/// [`crate::finish::finish_file`], its time in the log.
+/// [`crate::finish::finish_file`], its time in the log; on `gpu` where
+/// it takes the frame ([`crate::finish::finish_file_with`]).
 fn timed_finish(
+    gpu: Option<&crate::finish::GpuFinish>,
     image: &WorkingImage,
     edit: &Edit,
     finish: &crate::finish::FinishInput,
     settings: &greycard_render::export::Settings,
 ) -> Result<greycard_render::export::Rendered, String> {
     let started = Instant::now();
-    let rendered =
-        crate::finish::finish_file(image, edit, finish, settings).map_err(|e| format!("{e:#}"))?;
+    let rendered = crate::finish::finish_file_with(gpu, image, edit, finish, settings)
+        .map_err(|e| format!("{e:#}"))?;
     tracing::info!(
         "finished {}x{} for the export in {:.2} s",
         rendered.width,
@@ -565,7 +608,7 @@ pub(super) fn walk_for_export(
 /// The file of `rendered`, finished under `edit`, as `written` says:
 /// the source's EXIF with its capture times moved by the frame's time
 /// shift and `lens` named where the source names none, and its name
-/// and edit as where it came from.
+/// and edit as where it came from; encoded and written.
 fn write_rendered(
     rendered: &greycard_render::export::Rendered,
     edit: &Edit,
@@ -573,6 +616,23 @@ fn write_rendered(
     lens: Option<greycard_core::exif::LensName>,
 ) -> Result<(), String> {
     let _encode = diagnostics::span("encode_and_write", written.source.as_deref());
+    let started = Instant::now();
+    let bytes = encode_rendered(rendered, edit, written, lens)?;
+    write_file(&written.path, &bytes)?;
+    tracing::info!(
+        "encoded and written in {:.2} s",
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+/// [`write_rendered`]'s file in memory.
+fn encode_rendered(
+    rendered: &greycard_render::export::Rendered,
+    edit: &Edit,
+    written: &Written,
+    lens: Option<greycard_core::exif::LensName>,
+) -> Result<Vec<u8>, String> {
     let shifted = written.metadata.as_deref().map(|m| {
         let mut m = greycard_core::exif::with_capture_shifted(m, written.time_shift);
         if let Some(lens) = &lens {
@@ -588,31 +648,77 @@ fn write_rendered(
             .map(|n| n.to_string_lossy().into_owned()),
         edit: Some(edit.to_json()),
     };
-    let started = Instant::now();
-    greycard_render::export::write_with(
+    greycard_render::export::encode(
         rendered,
         // The sheet's words in the file's XMP as the frame was made.
         &written.settings.for_edit(edit),
-        &written.path,
         shifted.as_ref(),
         &origin,
-        |path, bytes| {
-            let _write = diagnostics::span("write_file", Some(path));
-            std::fs::write(path, bytes)
-        },
     )
-    .map_err(|e| format!("{e:#}"))?;
-    tracing::info!(
-        "encoded and written in {:.2} s",
-        started.elapsed().as_secs_f64()
-    );
-    Ok(())
+    .map_err(|e| format!("{e:#}"))
+}
+
+/// `bytes` to the file at `path`, failed in `write_with`'s words.
+fn write_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    let _write = diagnostics::span("write_file", Some(path));
+    std::fs::write(path, bytes).map_err(|e| format!("writing {}: {e}", path.display()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use greycard_core::exif::LensName;
+
+    /// A frame encoded ahead, on its own thread, writes the file the
+    /// writer would have encoded and written, to the byte, in each
+    /// format; it holds the file's bytes alone while it waits.
+    #[test]
+    fn a_frame_encoded_ahead_writes_the_same_file() {
+        use greycard_render::export::{Format, Metadata, Pixels, Rendered, Settings};
+        let (w, h) = (64u32, 48u32);
+        let pixels: Vec<u8> = (0..w * h * 3).map(|i| (i * 37 % 251) as u8).collect();
+        let dir =
+            std::env::temp_dir().join(format!("greycard-encode-ahead-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for format in [Format::Jpeg, Format::Png, Format::WebP] {
+            let frame = |name: &str| Unwritten {
+                rendered: Rendered {
+                    width: w,
+                    height: h,
+                    pixels: Pixels::Eight(pixels.clone()),
+                },
+                edit: Edit::default(),
+                written: Written {
+                    settings: Settings {
+                        format,
+                        metadata: Metadata::All,
+                        ..Settings::default()
+                    },
+                    path: dir.join(name),
+                    source: None,
+                    metadata: None,
+                    time_shift: 0,
+                },
+                lens: None,
+                developed: (w * h) as u64,
+                review_exposure: false,
+                focus: None,
+                encoded: None,
+            };
+            frame("written").write().unwrap();
+            let mut ahead = frame("ahead");
+            ahead.encode_ahead();
+            let written = std::fs::read(dir.join("written")).unwrap();
+            assert_eq!(ahead.held(), written.len() as u64, "{format:?}");
+            ahead.write().unwrap();
+            assert_eq!(
+                std::fs::read(dir.join("ahead")).unwrap(),
+                written,
+                "{format:?}"
+            );
+        }
+        greycard_core::testing::remove_dir_retry(&dir);
+    }
 
     /// A frame waiting on the writer holds its pixels and its file
     /// encoded in memory: a 16-bit TIFF twice its pixels' bytes, a PNG
@@ -644,6 +750,7 @@ mod tests {
             developed: 61_000_000,
             review_exposure: false,
             focus: None,
+            encoded: None,
         };
         let eight = || Pixels::Eight(vec![0; 15_000]);
         let tiff = unwritten(

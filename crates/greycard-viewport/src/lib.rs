@@ -8,6 +8,7 @@
 //! ([`Rgba8`]), and the window makes Slint's of it.
 
 pub mod display;
+pub mod export;
 pub mod lost;
 pub mod peaking;
 mod pixels;

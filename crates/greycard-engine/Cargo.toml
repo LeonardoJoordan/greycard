@@ -21,6 +21,9 @@ greycard-ai = { path = "../greycard-ai" }
 greycard-lens = { path = "../greycard-lens" }
 greycard-gpu = { path = "../greycard-gpu" }
 greycard-render = { path = "../greycard-render" }
+# The viewport's shader, which finishes a batch export's frames on the
+# export's device where it draws them as the CPU does.
+greycard-viewport = { path = "../greycard-viewport" }
 # The thumbnail cache, keyed by the index's content hash, and the
 # sidecar helpers the reduced develop and the masks read.
 greycard-library = { path = "../greycard-library" }

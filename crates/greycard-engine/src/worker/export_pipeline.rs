@@ -11,10 +11,28 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{Builder, JoinHandle};
 
-const IN_FLIGHT: usize = 6;
+// Nine: with the finish and the encode off the writer, six left a 16-core
+// machine a third idle; nine took a batch of small JPEGs 9% faster,
+// twelve no faster again (5950X and RTX 5070, 2026-12-06).
+const IN_FLIGHT: usize = 9;
+/// Set to a number from 1 to 16, the frames in flight in its place:
+/// for measuring a machine's batch at other depths.
+const IN_FLIGHT_VAR: &str = "GREYCARD_EXPORT_IN_FLIGHT";
+
+/// The frames prepared side by side: [`IN_FLIGHT`], or what
+/// [`IN_FLIGHT_VAR`] asks.
+fn in_flight() -> usize {
+    std::env::var(IN_FLIGHT_VAR)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| (1..=16).contains(n))
+        .unwrap_or(IN_FLIGHT)
+}
 // Finished frames can wait for their turn at the writer while their
 // slots take new work. Bound that lookahead even if the first frame stalls.
-const LOOKAHEAD: usize = 2 * IN_FLIGHT;
+fn lookahead() -> usize {
+    2 * in_flight()
+}
 pub(super) const MAX_PIXELS: u64 = 24_000_000;
 // Keep the previous pixel budget for large images and their intermediates.
 const BUFFER_PIXELS: u64 = 3 * MAX_PIXELS;
@@ -24,14 +42,14 @@ type Rendered = (Instant, Edit, export::Unwritten);
 
 enum Work {
     Running(JoinHandle<Option<Rendered>>),
-    Finished(Option<Rendered>),
+    Finished(Option<Box<Rendered>>),
 }
 
 impl Work {
     fn take(self) -> Option<Rendered> {
         match self {
             Self::Running(thread) => thread.join().ok().flatten(),
-            Self::Finished(rendered) => rendered,
+            Self::Finished(rendered) => rendered.map(|r| *r),
         }
     }
 }
@@ -56,6 +74,8 @@ struct Pending {
 pub(super) struct Pipeline {
     set: Arc<Set>,
     subject: Arc<ExportSubject>,
+    /// The frames' finish on the device, where it takes them.
+    finish: Option<Arc<crate::finish::GpuFinish>>,
     lenses: Option<Arc<greycard_lens::Database>>,
     pending: VecDeque<Pending>,
     finished_tx: Sender<usize>,
@@ -87,11 +107,16 @@ impl Pipeline {
             return None;
         }
         let subject = Arc::new(ExportSubject::new(session, store, gpu).ok()?);
+        let finish = gpu.and_then(crate::finish::GpuFinish::new).map(Arc::new);
         let (finished_tx, finished_rx) = mpsc::channel();
-        tracing::info!("export: preparing up to {IN_FLIGHT} JPEGs with one WebGPU Subject session");
+        tracing::info!(
+            "export: preparing up to {} JPEGs with one WebGPU Subject session",
+            in_flight()
+        );
         Some(Self {
             set,
             subject,
+            finish,
             lenses,
             pending: VecDeque::new(),
             finished_tx,
@@ -130,7 +155,7 @@ impl Pipeline {
                 .chain(
                     q.exports
                         .iter()
-                        .take(LOOKAHEAD - 1)
+                        .take(lookahead() - 1)
                         .map_while(|job| match job {
                             Job::ExportFrame { set, index, frame }
                                 if Arc::ptr_eq(set, &self.set) =>
@@ -171,7 +196,7 @@ impl Pipeline {
     fn complete(&mut self, index: usize) {
         if let Some(pending) = self.pending.iter_mut().find(|p| p.index == index) {
             let work = std::mem::replace(&mut pending.work, Work::Finished(None));
-            pending.work = Work::Finished(work.take());
+            pending.work = Work::Finished(work.take().map(Box::new));
         }
     }
 
@@ -191,8 +216,9 @@ impl Pipeline {
             .filter(|p| matches!(p.work, Work::Running(_)))
             .count();
         let mut buffered: u64 = self.pending.iter().map(|p| p.pixels).sum();
-        while active < IN_FLIGHT
-            && self.pending.len() < LOOKAHEAD
+        let (in_flight, lookahead) = (in_flight(), lookahead());
+        while active < in_flight
+            && self.pending.len() < lookahead
             && !self.set.is_canceled()
             && !self.subject.stopped()
         {
@@ -224,6 +250,7 @@ impl Pipeline {
             let (_, frame) = next.pop_front().expect("a candidate was just inspected");
             let source = file.clone();
             let subject = self.subject.clone();
+            let finish = self.finish.clone();
             let set = self.set.clone();
             let lenses = self.lenses.clone();
             let deliver = deliver.clone();
@@ -240,6 +267,7 @@ impl Pipeline {
                         &frame,
                         &source,
                         subject,
+                        finish.as_deref(),
                         lenses.as_deref(),
                         &deliver,
                         &set.settings,

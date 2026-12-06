@@ -142,10 +142,123 @@ pub fn finish_file(
     input: &FinishInput,
     settings: &export::Settings,
 ) -> anyhow::Result<export::Rendered> {
-    let mut rendered = render(image, edit, input, settings)?;
+    finish_file_with(None, image, edit, input, settings)
+}
+
+/// [`finish_file`], its pixels drawn by `gpu` where it takes the frame
+/// ([`GpuFinish::render`]) and by the CPU where it does not.
+pub fn finish_file_with(
+    gpu: Option<&GpuFinish>,
+    image: &WorkingImage,
+    edit: &Edit,
+    input: &FinishInput,
+    settings: &export::Settings,
+) -> anyhow::Result<export::Rendered> {
+    let mut rendered = match gpu.and_then(|g| g.render(image, edit, input, settings)) {
+        Some(rendered) => rendered,
+        None => render(image, edit, input, settings)?,
+    };
     export::border(&mut rendered, settings);
     export::mark(&mut rendered, settings)?;
     Ok(rendered)
+}
+
+/// Set to anything but empty, an export finishes every frame on the
+/// CPU: for a comparison of the two, or a device that draws wrong.
+pub const CPU_FINISH: &str = "GREYCARD_EXPORT_CPU_FINISH";
+
+/// The viewport's shader as a batch export's finish
+/// (`greycard_viewport::export`), shared by the frames in flight: each
+/// makes its frame ready on its own thread and they take turns at the
+/// device. Let go of when the device fails, and every frame after
+/// finishes on the CPU, as one it does not take does.
+pub struct GpuFinish {
+    finisher: std::sync::Mutex<Option<greycard_viewport::export::Finisher>>,
+    most_side: u32,
+}
+
+impl GpuFinish {
+    /// One on `gpu`'s device; none where [`CPU_FINISH`] asks for the
+    /// CPU or the device cannot build the shader's pipelines.
+    pub fn new(gpu: &greycard_gpu::Context) -> Option<Self> {
+        if std::env::var_os(CPU_FINISH).is_some_and(|v| !v.is_empty()) {
+            tracing::info!("export: finishing on the CPU, as {CPU_FINISH} asks");
+            return None;
+        }
+        match greycard_viewport::export::Finisher::new(gpu.device(), gpu.queue()) {
+            Ok(finisher) => {
+                tracing::info!("export: finishing on {}", gpu.name());
+                Some(Self {
+                    most_side: finisher.most_side(),
+                    finisher: std::sync::Mutex::new(Some(finisher)),
+                })
+            }
+            Err(e) => {
+                tracing::warn!("export: finishing on the CPU, the GPU's finish failed: {e:#}");
+                None
+            }
+        }
+    }
+
+    /// What [`render`] makes of `image`, drawn by the shader; none
+    /// where the shader does not draw the frame as the CPU does (a
+    /// geometry, a resize, a file of sixteen bits or one channel, a
+    /// space under its own curve), or the device has failed.
+    pub fn render(
+        &self,
+        image: &WorkingImage,
+        edit: &Edit,
+        input: &FinishInput,
+        settings: &export::Settings,
+    ) -> Option<export::Rendered> {
+        let (w, h) = (image.width as f32, image.height as f32);
+        let edit = &Edit {
+            geometry: edit.geometry.with_camera_frame(w, h, input.camera),
+            ..edit.clone()
+        };
+        if !edit.geometry.is_identity_on(w, h, None) {
+            return None;
+        }
+        let planes = input
+            .planes
+            .as_ref()
+            .filter(|p| (p.width as u32, p.height as u32) == input.source);
+        let loader = crate::stages::stores();
+        let frame = greycard_viewport::export::Frame {
+            image,
+            edit,
+            loader: &loader,
+            source: input.source,
+            settings,
+            learned: &input.rasters,
+            guide: input.guide.as_deref(),
+            kind: input.kind,
+            white: input.white.as_ref(),
+            planes,
+        };
+        let prepared = match greycard_viewport::export::prepare(&frame, self.most_side) {
+            Ok(prepared) => prepared,
+            Err(why) => {
+                tracing::debug!("export: the CPU finishes this frame: {why:?}");
+                return None;
+            }
+        };
+        let waiting = crate::export_diagnostics::span("queue_gpu_finish", None);
+        let mut held = self.finisher.lock().ok()?;
+        drop(waiting);
+        let finisher = held.as_mut()?;
+        let _drawing = crate::export_diagnostics::span("gpu_finish", None);
+        match finisher.draw(&prepared) {
+            Ok(rendered) => Some(rendered),
+            Err(e) => {
+                tracing::warn!(
+                    "export: the GPU's finish failed, the CPU finishes from here: {e:#}"
+                );
+                *held = None;
+                None
+            }
+        }
+    }
 }
 
 #[cfg(test)]

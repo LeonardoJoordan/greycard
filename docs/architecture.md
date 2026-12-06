@@ -35,7 +35,7 @@ as its `Cargo.toml` has them; test-only dependencies are left out.
 | `greycard-render` | A developed frame made into a picture or a file: the CPU finish the shader is held to, AgX, the profile tone curve, the output sharpen, the masks' detail bands, geometry, the border, the watermark, and the export (JPEG, PNG, 16-bit TIFF, and lossless WebP) | core, edit |
 | `greycard-library` | The SQLite index, the roots, the thumbnail cache, collections, stacks and their carried copies, the catalog import, and a sidecar held or noted from disk | core, edit, edit-io |
 | `greycard-viewport` | The viewport's shader and its renderer, the scopes' binning, the monitor's display table, and the device's loss flag; no Slint type | core, edit, gpu, render |
-| `greycard-engine` | The stage list and the walk, the worker and its jobs, the reduced develop, the thumbnail pool, the previews, the edit's pictures, the models' side, the export queue, sheet, and headless run, the settings subset, and the camera match's runner and the measurement runners over the export's develop | core, edit, edit-io, lens, gpu, render, ai, match, library |
+| `greycard-engine` | The stage list and the walk, the worker and its jobs, the reduced develop, the thumbnail pool, the previews, the edit's pictures, the models' side, the export queue, sheet, and headless run, the settings subset, and the camera match's runner and the measurement runners over the export's develop | core, edit, edit-io, lens, gpu, render, ai, match, library, viewport |
 | `greycard-slint` | The `.slint` files compiled to Rust, a crate of its own so a change to the editor's code does not recompile them | none |
 | `greycard-version` | The build's version and its label, the commit stamped by the build script, a crate of its own so a new commit recompiles only the two binaries' crates | none |
 | `greycard-i18n-probe` | A test of the window's translation mechanism on a catalog of its own: one `.slint` component, one French `.po`, select and read; never shipped (`publish = false`) | none |
@@ -48,8 +48,9 @@ as its `Cargo.toml` has them; test-only dependencies are left out.
 The layers, each crate naming only crates on rows below its own:
 
 ```
-5   greycard-ui                               greycard-cli
-4   greycard-viewport                         greycard-engine
+6   greycard-ui                               greycard-cli
+5                                             greycard-engine
+4   greycard-viewport
 3                       greycard-library
 2   greycard-render     greycard-edit-io
 1   greycard-edit   greycard-gpu   greycard-ai   greycard-lens   greycard-match
@@ -78,14 +79,17 @@ The rules, in prose:
   Whoever owns a wgpu device and queue hands them over
   (`Worker::set_gpu`), and the worker builds its `greycard_gpu::Context`
   on them on its own thread (`Context::from_device`); without one,
-  every stage runs on the CPU (§454).
+  every stage runs on the CPU (§454). A batch's export finishes its
+  frames with the viewport's shader on that lent device (§772), so the
+  engine is over the viewport too.
 - **The viewport is over gpu and render** and holds no Slint type:
   what the device gives back is a plain `Rgba8`, and the window makes
   Slint's picture of it (§509). Nothing outside it reads the WGSL.
 - **The window is on everything below it**, and the only crate that
   names Slint besides `greycard-slint`.
-- **The command line is on the engine and has no window**: no
-  viewport, no Slint.
+- **The command line is on the engine and has no window**: it names
+  no viewport and no Slint; the viewport reaches it only through the
+  engine's export (§772).
 
 A test, `crates/greycard-core/tests/layering.rs`, holds the rule: it
 fails when `cargo metadata` and the table above part ways in either

@@ -142,7 +142,7 @@ pub(crate) fn install(app: &App, state: &Rc<Shared>, worker: &Rc<Worker>) {
                 st.work
                     .export_last_folder
                     .clone()
-                    .or_else(|| dirs::download_dir())
+                    .or_else(dirs::download_dir)
                     .unwrap_or_default()
             } else {
                 PathBuf::from(typed.as_str())

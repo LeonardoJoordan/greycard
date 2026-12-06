@@ -865,28 +865,12 @@ fn finish_framed<T: Copy + Default + Send, const N: usize>(
         }
         None => image,
     };
-    let mut global = finish::Baked::global(edit, kind)
-        .with_profile_tone(crate::profile_tone::ProfileTone::of(edit, loader));
+    let mut global = global_of(edit, loader, kind);
     if settings.model_input {
         global.curves.identity = false;
     }
-    let stops = kind.baseline(&edit.light) + edit.light.exposure;
     let (sw, sh) = (source.0 as f32, source.1 as f32);
-    let locals: Vec<finish::Local> = edit
-        .adjustments
-        .iter()
-        .take(finish::MAX_LOCALS)
-        .map(|a| {
-            let rasters = finish::rasterize(&a.mask, sh / sw, |i| learned.get(&(a.id, i)).cloned());
-            let mut local = finish::Local::of(a, rasters, white);
-            if local.enabled
-                && let Some(p) = guide.and_then(|g| g.picture.as_ref())
-            {
-                local.refine(p, sh / sw, global.light.exposure, stops);
-            }
-            local
-        })
-        .collect();
+    let locals = locals_of(edit, source, learned, guide, white, &global, kind);
     // A pixel of the image, through the resize and the frame, to the
     // source, in units of the source's width.
     let frame = edit.geometry.frame(sw, sh, None);
@@ -920,28 +904,8 @@ fn finish_framed<T: Copy + Default + Send, const N: usize>(
         (stops(x, y), noise)
     };
     let m = settings.space.matrix();
-    // The look table, read once for the whole image; the viewport is
-    // handed the same one (the loader keeps it), so the two agree.
-    // A look at no strength is no look, and skipping it here spares
-    // the finish a branch a pixel.
-    // A table fitted under another display curve is no look here, as
-    // it is none in the viewport (`LookLut::look_under`).
-    // A table of ours is not laid over a camera profile's own curve
-    // (`look::over_profile_curve`), as the viewport does not lay it.
-    let look = edit
-        .look_lut
-        .look_under(loader, edit.display_curve)
-        .filter(|l| !l.is_off())
-        .filter(|l| global.profile_curve().is_none() || greycard_edit::look::over_profile_curve(l));
-    // The plane is only read where a shift asks for it; the pixel's
-    // own luminance is the same answer when none does, and skipping it
-    // spares the finish a lookup a pixel. A plane with nothing in it
-    // is no plane, as `Renderer::set_guide` also has it, and the same
-    // fallback is the right answer for it.
-    let guide = guide
-        .filter(|g| !g.data.is_empty())
-        .filter(|_| reads_guide(edit))
-        .map(|g| (g, sw));
+    let look = look_of(edit, loader, &global);
+    let guide = guide_read(edit, guide).map(|g| (g, sw));
     let detail = detail.map(|(d, meta)| (detail_fitted.as_ref().unwrap_or(d), meta));
     let pixels = finish::finish_encoded(
         image,
@@ -958,6 +922,85 @@ fn finish_framed<T: Copy + Default + Send, const N: usize>(
         encode,
     );
     (pixels, (image.width as u32, image.height as u32))
+}
+
+/// The picture's own look under `edit` for the finish: its light,
+/// colors and curves baked, with the camera profile's tone curve
+/// `loader` holds. Shared by the CPU finish and the GPU's
+/// (`greycard_viewport::export`), so the two bake it alike.
+pub fn global_of(
+    edit: &greycard_edit::Edit,
+    loader: &dyn greycard_edit::Loader,
+    kind: finish::Source,
+) -> finish::Baked {
+    finish::Baked::global(edit, kind)
+        .with_profile_tone(crate::profile_tone::ProfileTone::of(edit, loader))
+}
+
+/// The edit's local adjustments as the finish takes them, on a picture
+/// developed at `source`: each mask's shapes made rasters, the learned
+/// ones from `learned` by adjustment id and component, its own white
+/// balance made from `white`, and refined on `guide`'s picture where it
+/// has one. `global` is [`global_of`]'s.
+pub fn locals_of(
+    edit: &greycard_edit::Edit,
+    source: (u32, u32),
+    learned: &std::collections::HashMap<(u64, usize), std::sync::Arc<Raster>>,
+    guide: Option<&finish::Guide>,
+    white: Option<&greycard_edit::WhiteShift>,
+    global: &finish::Baked,
+    kind: finish::Source,
+) -> Vec<finish::Local> {
+    let stops = kind.baseline(&edit.light) + edit.light.exposure;
+    let aspect = source.1 as f32 / source.0 as f32;
+    edit.adjustments
+        .iter()
+        .take(finish::MAX_LOCALS)
+        .map(|a| {
+            let rasters = finish::rasterize(&a.mask, aspect, |i| learned.get(&(a.id, i)).cloned());
+            let mut local = finish::Local::of(a, rasters, white);
+            if local.enabled
+                && let Some(p) = guide.and_then(|g| g.picture.as_ref())
+            {
+                local.refine(p, aspect, global.light.exposure, stops);
+            }
+            local
+        })
+        .collect()
+}
+
+/// The look table the finish lays, read once for the whole image; the
+/// viewport is handed the same one (the loader keeps it), so the two
+/// agree. A look at no strength is no look, and skipping it spares the
+/// finish a branch a pixel. A table fitted under another display curve
+/// is no look here, as it is none in the viewport
+/// (`LookLut::look_under`). A table of ours is not laid over a camera
+/// profile's own curve (`look::over_profile_curve`), as the viewport
+/// does not lay it.
+pub fn look_of(
+    edit: &greycard_edit::Edit,
+    loader: &dyn greycard_edit::Loader,
+    global: &finish::Baked,
+) -> Option<greycard_core::lut::Look> {
+    edit.look_lut
+        .look_under(loader, edit.display_curve)
+        .filter(|l| !l.is_off())
+        .filter(|l| global.profile_curve().is_none() || greycard_edit::look::over_profile_curve(l))
+}
+
+/// The guide plane the finish reads, of the one the develop made. It
+/// is only read where a shift asks for it; the pixel's own luminance
+/// is the same answer when none does, and skipping it spares the
+/// finish a lookup a pixel. A plane with nothing in it is no plane, as
+/// `Renderer::set_guide` also has it, and the same fallback is the
+/// right answer for it.
+pub fn guide_read<'a>(
+    edit: &greycard_edit::Edit,
+    guide: Option<&'a finish::Guide>,
+) -> Option<&'a finish::Guide> {
+    guide
+        .filter(|g| !g.data.is_empty())
+        .filter(|_| reads_guide(edit))
 }
 
 /// What the finish is handed for a frame, before any pixel goes
@@ -1317,6 +1360,21 @@ pub fn write_with(
     origin: &Origin,
     write_bytes: impl FnOnce(&Path, &[u8]) -> std::io::Result<()>,
 ) -> Result<()> {
+    let bytes = encode(rendered, settings, source, origin)?;
+    write_bytes(path, &bytes).with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+/// The file [`write_with`] writes, in memory: the picture encoded in the
+/// settings' format with its profile, EXIF and XMP. Nothing of it hangs
+/// on where it is written, so a batch encodes its frames side by side
+/// and writes them in order.
+pub fn encode(
+    rendered: &Rendered,
+    settings: &Settings,
+    source: Option<&RawMetadata>,
+    origin: &Origin,
+) -> Result<Vec<u8>> {
     use image::codecs::{jpeg::JpegEncoder, png::PngEncoder};
     use image::{ExtendedColorType, ImageEncoder};
     // A grey space's picture is one channel and a color space's three;
@@ -1447,8 +1505,7 @@ pub fn write_with(
     if !matches!(tags, Tags::Nothing) && matches!(settings.format, Format::Jpeg | Format::Png) {
         bytes = exif::with_packet(bytes, |limit| packet(limit).unwrap_or_default());
     }
-    write_bytes(path, &bytes).with_context(|| format!("writing {}", path.display()))?;
-    Ok(())
+    Ok(bytes)
 }
 
 /// The longest side a WebP export may have: libwebp's

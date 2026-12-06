@@ -1574,6 +1574,6 @@ mod tests {
         ]
         .concat();
         assert_eq!(jpeg_xmp(&at("late.jpg", &late)).unwrap(), None);
-        std::fs::remove_dir_all(&dir).unwrap();
+        crate::testing::remove_dir_retry(&dir);
     }
 }

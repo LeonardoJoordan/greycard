@@ -2105,7 +2105,7 @@ mod tests {
         assert!(nvidia_library(&gpu.join("libonnxruntime.so.1.28.0")));
         assert!(!nvidia_library(&own.join("libonnxruntime.so")));
         assert!(nvidia_library(&gpu.join("libonnxruntime.so.1.28.0")));
-        std::fs::remove_dir_all(&dir).unwrap();
+        greycard_core::testing::remove_dir_retry(&dir);
     }
 
     /// A file's Core ML compile is kept apart from another file's, and

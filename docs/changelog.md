@@ -32,6 +32,11 @@ design note behind it.
 
 ### Speed
 
+- A batch export of JPEGs finishes its frames on the GPU, with the
+  viewport's own shader, and encodes nine files at once: 3145 small
+  frames with Subject and Background masks in 6 minutes instead of 17
+  on an RTX 5070, the files within a fraction of a level of the CPU's
+  ([§772](https://github.com/jessolmstead/greycard/blob/master/docs/notes/772-a-batchs-finish-on-the-viewports-shader.md)).
 - On Linux with an NVIDIA card, an export's Subject and Background
   masks run on TensorRT when ONNX Runtime's NVIDIA build is in
   `~/.local/share/greycard/nvidia`: a mask in 28 ms instead of 286 on
