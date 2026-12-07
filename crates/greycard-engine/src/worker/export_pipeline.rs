@@ -106,8 +106,8 @@ impl Pipeline {
         if session.is_none() && editor.has_card_subject() {
             return None;
         }
-        let subject = Arc::new(ExportSubject::new(session, store, gpu).ok()?);
         let finish = gpu.and_then(crate::finish::GpuFinish::new).map(Arc::new);
+        let subject = Arc::new(ExportSubject::new(session, store, gpu, finish.clone()).ok()?);
         let (finished_tx, finished_rx) = mpsc::channel();
         tracing::info!(
             "export: preparing up to {} JPEGs with one WebGPU Subject session",
@@ -272,7 +272,7 @@ impl Pipeline {
                         &deliver,
                         &set.settings,
                         set.exposure_at(index),
-                        set.reviews_focus(),
+                        set.focus_review(),
                     )?;
                     Some((started, edit, rendered))
                 })

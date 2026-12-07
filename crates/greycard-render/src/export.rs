@@ -1211,6 +1211,34 @@ pub fn reduced_frame(
         })
 }
 
+/// What a learned model is shown of `edit`, and how: the global look
+/// alone (no locals, geometry, vignette, grain or output sharpen), in
+/// sRGB, no more than `long_edge` on its long side, unsharpened, as a
+/// model's input ([`Settings::model_input`]). The CPU's preview and the
+/// GPU's draw the same edit under the same settings.
+pub fn model_view(
+    edit: &greycard_edit::Edit,
+    long_edge: Option<u32>,
+) -> (greycard_edit::Edit, Settings) {
+    let mut edit = edit.clone();
+    edit.adjustments.clear();
+    edit.geometry = Default::default();
+    edit.vignette = Default::default();
+    edit.grain = Default::default();
+    edit.output_sharpen = Default::default();
+    let settings = Settings {
+        format: Format::Jpeg,
+        long_edge,
+        space: Space::Srgb,
+        // The models see the picture as it is, not sharpened for a
+        // screen.
+        sharpen: Sharpen::Off,
+        model_input: true,
+        ..Default::default()
+    };
+    (edit, settings)
+}
+
 /// The size [`fit`] takes a picture of this size to, or none when it
 /// already fits.
 pub fn fit_size(width: usize, height: usize, long_edge: Option<u32>) -> Option<(u32, u32)> {

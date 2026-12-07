@@ -87,6 +87,18 @@ impl Renderer {
         }
     }
 
+    /// The source's texel in full-size develop pixels: a picture the
+    /// export made smaller draws the mixer's and the color windows'
+    /// hue from a box spanning the part of the scene the full size's
+    /// does, as the CPU's `finish::local_ab_at` reads it. One, the
+    /// viewport's, unless set.
+    pub fn set_reach(&mut self, reach: f32) {
+        if self.mean_reach != reach {
+            self.mean_reach = reach;
+            self.redraw = true;
+        }
+    }
+
     /// A 3D texture of the look table, its values as they are: a
     /// `.cube` may hand back more than one, so half floats and not a
     /// normalized format.

@@ -1522,7 +1522,11 @@ pub(crate) fn install(app: &App, state: &Rc<Shared>, worker: &Rc<Worker>) {
                 .current
                 .map(|c| crate::panel::sync::frame_name(&st, c))
                 .unwrap_or_default();
-            st.sheets.mask_clipboard = crate::clipboard::MaskClip::copy(&edit, id, name);
+            let aspect = st
+                .current
+                .and_then(|c| crate::panel::browser::frame_aspect(&mut st, c));
+            st.sheets.mask_clipboard =
+                crate::clipboard::MaskClip::copy(&edit, id, name).map(|m| m.with_aspect(aspect));
             app.set_mask_held(st.sheets.mask_clipboard.is_some());
         });
     }

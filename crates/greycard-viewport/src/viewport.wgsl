@@ -199,7 +199,11 @@ struct Params {
     // pixel below 1:1 (`minify::taps`); one, the single tap at the
     // pixel's center, at 1:1 and above. In y the whole factor the
     // source went up reduced by, past the device's textures; one for
-    // a picture that went up whole (`to_texture`).
+    // a picture that went up whole (`to_texture`). In z the block grid
+    // past 1:1 (`magnify::blocked`). In w a source texel in full-size
+    // develop pixels, which the hue's mean box is scaled by
+    // (`local_ab_of`): one, or zero read as one, but for an export's
+    // picture made smaller.
     minify: vec4<f32>,
     // In x the midtones, stops of shift by the guide plane's
     // luminance as the highlights and shadows are; `finish.rs` says
@@ -1663,22 +1667,36 @@ fn local_ab(s: vec2<f32>) -> vec2<f32> {
     return local_ab_of(src, s);
 }
 
-// `local_ab` of another texture of the source's size.
+// `local_ab` of another texture of the source's size. The box spans
+// the same part of the scene at any size, as `local_ab_at` has it: a
+// texel `p.minify.w` of a full-size develop pixel (one where it is
+// not set), the box's half-width MEAN_RADIUS and a half full-size
+// pixels, at least the texel itself, and a tap it covers in part
+// counts for that part. At one it is the plain 5x5: every weight one,
+// summed in the same order, over 25.
 fn local_ab_of(tex: texture_2d<f32>, s: vec2<f32>) -> vec2<f32> {
     let limit = vec2<i32>(textureDimensions(tex)) - vec2<i32>(1, 1);
     let center = vec2<i32>(floor(s));
+    var reach = p.minify.w;
+    if (reach <= 0.0) {
+        reach = 1.0;
+    }
+    let half = max((f32(MEAN_RADIUS) + 0.5) * reach, 0.5);
+    let r = i32(ceil(half - 0.5));
     var acc = vec2<f32>(0.0);
-    for (var j = -MEAN_RADIUS; j <= MEAN_RADIUS; j = j + 1) {
+    for (var j = -r; j <= r; j = j + 1) {
         let sy = clamp(center.y + j, 0, limit.y);
-        for (var i = -MEAN_RADIUS; i <= MEAN_RADIUS; i = i + 1) {
+        let wy = clamp(half + 0.5 - f32(abs(j)), 0.0, 1.0);
+        for (var i = -r; i <= r; i = i + 1) {
             let sx = clamp(center.x + i, 0, limit.x);
+            let wx = clamp(half + 0.5 - f32(abs(i)), 0.0, 1.0);
             let t = textureLoad(tex, vec2<i32>(sx, sy), 0).rgb;
             let c = vec3<f32>(dot(p.w0.xyz, t), dot(p.w1.xyz, t), dot(p.w2.xyz, t));
             let lms = signed_cbrt(vec3<f32>(dot(p.ok_in0.xyz, c), dot(p.ok_in1.xyz, c), dot(p.ok_in2.xyz, c)));
-            acc = acc + (LMS_TO_LAB * lms).yz;
+            acc = acc + (wx * wy) * (LMS_TO_LAB * lms).yz;
         }
     }
-    let n = f32(2 * MEAN_RADIUS + 1);
+    let n = 2.0 * half;
     return acc / (n * n);
 }
 

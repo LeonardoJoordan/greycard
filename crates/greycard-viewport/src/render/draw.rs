@@ -131,7 +131,8 @@ struct Params {
     /// (`minify::taps`), in y the factor the texture is reduced by,
     /// in z a picture pixel's side in frame pixels, the grid the
     /// shader snaps to, where the view draws blocks, and 0 elsewhere,
-    /// the bilinear (`magnify::blocked`).
+    /// the bilinear (`magnify::blocked`), and in w a source texel in
+    /// full-size develop pixels, the hue mean's reach (`set_reach`).
     minify: [f32; 4],
     /// In x the midtones (`Tone::midtones`): stops of shift by the
     /// guide plane's region, as the highlights and shadows are. In y
@@ -517,7 +518,7 @@ impl Renderer {
                 } else {
                     0.0
                 },
-                0.0,
+                self.mean_reach,
             ],
             tone: [v.light.tone.midtones, grain_base, 0.0, 0.0],
             osharp: [0.0; 4],
@@ -1023,6 +1024,20 @@ impl Renderer {
         self.redraw = true;
     }
 
+    /// A developed picture already on the device as the source: what
+    /// [`Self::upload`] would make of it, RGBA half floats within the
+    /// device's textures, made there (the export's model preview,
+    /// resized on the device). The caller has checked its size.
+    pub fn use_source(&mut self, texture: gpu::Texture) {
+        self.reduced_said = None;
+        self.full = (texture.width(), texture.height());
+        self.source = Some(texture);
+        self.encoded = false;
+        self.scopes.pixels = None;
+        self.scopes.new_source();
+        self.redraw = true;
+    }
+
     /// The whole factor the source went up reduced by: 1 for one that
     /// fit the device as it is.
     pub fn reduced_by(&self) -> u32 {
@@ -1171,13 +1186,19 @@ impl Renderer {
                 depth_or_array_layers: 1,
             },
         );
-        self.queue.submit(Some(encoder.finish()));
+        let submitted = self.queue.submit(Some(encoder.finish()));
         let slice = buffer.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(gpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        crate::lost::poll(&self.device, gpu::PollType::wait_indefinitely())
+        // This copy and what the queue ran before it, not what another
+        // thread's export frame submitted since.
+        let waited = gpu::PollType::Wait {
+            submission_index: Some(submitted),
+            timeout: None,
+        };
+        crate::lost::poll(&self.device, waited)
             .map_err(anyhow::Error::msg)
             .context("waiting for the read back")?;
         rx.recv()

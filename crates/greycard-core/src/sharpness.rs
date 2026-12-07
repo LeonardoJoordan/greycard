@@ -190,6 +190,160 @@ fn level_at(rgb: &[u8], width: usize, height: usize, edge: usize) -> Option<f32>
     Some(if *top > 0.0 { top.log2() } else { f32::MIN })
 }
 
+/// The side of the square tiles [`region_focus`] reads a region in.
+pub const REGION_TILE: usize = 32;
+
+/// How far in from a region's edge [`region_focus`] starts reading, so
+/// a sharp crowd just past a blurred runner's outline is not his.
+pub const REGION_SHRINK: usize = 6;
+
+/// The half width of the blur [`region_focus`] blurs again with: a box
+/// of nine.
+pub const REBLUR_RADIUS: usize = 4;
+
+/// A tile's mean step, in eight-bit levels, under which it is too flat
+/// to say anything of the focus: a plain stretch of shirt.
+pub const REGION_FLAT: f32 = 1.5;
+
+/// How sharp a region of a picture is, nought to a hundred (§775).
+///
+/// The reblur measure (Crété, Dolmière, Ladret and Nicolas, "The blur
+/// effect: perception and estimation with a new no-reference perceptual
+/// blur metric", 2007): blurring a sharp tile again by a box of nine
+/// takes most of its pixel-to-pixel steps away, blurring a blurred one
+/// takes little, whatever the light or the colour. Each tile's share of
+/// its steps the blur takes, over the tiles of [`REGION_TILE`] on the
+/// picture's own grid that are at least half inside the region shrunk
+/// by [`REGION_SHRINK`] and not flat ([`REGION_FLAT`]); the median of
+/// them, so most of the region must be sharp, not one patch of it.
+///
+/// `luma` is in eight-bit levels, encoded rather than linear, and
+/// `inside` is the region, both `width` by `height`, row by row. `None`
+/// where no tile reads.
+pub fn region_focus(luma: &[f32], width: usize, height: usize, inside: &[bool]) -> Option<f32> {
+    if luma.len() < width * height || inside.len() < width * height {
+        return None;
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (width, height, 0, 0);
+    for y in 0..height {
+        let row = &inside[y * width..(y + 1) * width];
+        if let (Some(first), Some(last)) =
+            (row.iter().position(|&v| v), row.iter().rposition(|&v| v))
+        {
+            x0 = x0.min(first);
+            x1 = x1.max(last);
+            y0 = y0.min(y);
+            y1 = y1.max(y);
+        }
+    }
+    if x0 > x1 {
+        return None;
+    }
+    // The blur read on a crop about the region, wide enough that every
+    // step a tile reads has its own blurred neighbours.
+    let margin = REBLUR_RADIUS + 1;
+    let (cx0, cy0) = (x0.saturating_sub(margin), y0.saturating_sub(margin));
+    let (cx1, cy1) = ((x1 + margin).min(width - 1), (y1 + margin).min(height - 1));
+    let (cw, ch) = (cx1 - cx0 + 1, cy1 - cy0 + 1);
+    let mut crop = vec![0.0f32; cw * ch];
+    for y in 0..ch {
+        crop[y * cw..(y + 1) * cw].copy_from_slice(&luma[(cy0 + y) * width + cx0..][..cw]);
+    }
+    let blurred = box_blur(&crop, cw, ch, REBLUR_RADIUS);
+    let core = shrink(inside, width, height, (x0, y0, x1, y1), REGION_SHRINK);
+    let at = |x: usize, y: usize| (y - cy0) * cw + (x - cx0);
+
+    let mut ratios = Vec::new();
+    for ty in y0 / REGION_TILE..=y1 / REGION_TILE {
+        for tx in x0 / REGION_TILE..=x1 / REGION_TILE {
+            let (mut n, mut steps, mut taken) = (0usize, 0.0f32, 0.0f32);
+            for y in (ty * REGION_TILE).max(1)..((ty + 1) * REGION_TILE).min(height) {
+                for x in (tx * REGION_TILE).max(1)..((tx + 1) * REGION_TILE).min(width) {
+                    if !core[y * width + x] {
+                        continue;
+                    }
+                    n += 1;
+                    let i = at(x, y);
+                    for j in [at(x - 1, y), at(x, y - 1)] {
+                        let step = (crop[i] - crop[j]).abs();
+                        let left = (blurred[i] - blurred[j]).abs();
+                        steps += step;
+                        taken += (step - left).max(0.0);
+                    }
+                }
+            }
+            if n >= REGION_TILE * REGION_TILE / 2 && steps / (2 * n) as f32 > REGION_FLAT {
+                ratios.push(taken / steps);
+            }
+        }
+    }
+    if ratios.is_empty() {
+        return None;
+    }
+    let mid = ratios.len() / 2;
+    let (_, median, _) = ratios.select_nth_unstable_by(mid, f32::total_cmp);
+    Some(100.0 * *median)
+}
+
+/// `inside` with `r` pixels taken off its edge (the minimum over a
+/// square of `2r+1`, cut down at the picture's border), read within
+/// `bounds` (its first and last column and row): false everywhere
+/// else. Each pass counts the unset pixels along its line once, so a
+/// pixel's window is one subtraction.
+fn shrink(
+    inside: &[bool],
+    width: usize,
+    height: usize,
+    (x0, y0, x1, y1): (usize, usize, usize, usize),
+    r: usize,
+) -> Vec<bool> {
+    // Unset pixels before each place on a line of `len`, `at(k)` its
+    // k-th: the window k-r..=k+r is clear where none is unset in it.
+    fn clear_runs(
+        len: usize,
+        r: usize,
+        from: usize,
+        to: usize,
+        at: impl Fn(usize) -> bool,
+        mut out: impl FnMut(usize, bool),
+    ) {
+        let lo = from.saturating_sub(r);
+        let hi = (to + r).min(len - 1);
+        let mut unset = vec![0u32; hi - lo + 2];
+        for k in lo..=hi {
+            unset[k - lo + 1] = unset[k - lo] + u32::from(!at(k));
+        }
+        for k in from..=to {
+            let (a, b) = (k.saturating_sub(r).max(lo), (k + r).min(hi));
+            out(k, unset[b - lo + 1] == unset[a - lo]);
+        }
+    }
+    let mut across = vec![false; width * height];
+    for y in y0..=y1 {
+        let row = &inside[y * width..(y + 1) * width];
+        clear_runs(
+            width,
+            r,
+            x0,
+            x1,
+            |x| row[x],
+            |x, v| across[y * width + x] = v,
+        );
+    }
+    let mut out = vec![false; width * height];
+    for x in x0..=x1 {
+        clear_runs(
+            height,
+            r,
+            y0,
+            y1,
+            |y| across[y * width + x],
+            |y, v| out[y * width + x] = v,
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,5 +527,123 @@ mod tests {
                 took.as_secs_f64() * 1e3
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod region_tests {
+    use super::*;
+
+    /// A textured picture: blocks of `cell` pixels, each at a level of
+    /// 40 to 200 from a fixed hash (edges of every height, not a
+    /// period a blur would settle into), box-blurred `blur` times by a
+    /// radius of two.
+    fn checker(w: usize, h: usize, cell: usize, blur: usize) -> Vec<f32> {
+        let mut v: Vec<f32> = (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w / cell) as u32, (i / w / cell) as u32);
+                let hash = (x.wrapping_mul(73_856_093) ^ y.wrapping_mul(19_349_663))
+                    .wrapping_mul(2_654_435_761);
+                40.0 + (hash >> 24) as f32 * 160.0 / 255.0
+            })
+            .collect();
+        for _ in 0..blur {
+            v = box_blur(&v, w, h, 2);
+        }
+        v
+    }
+
+    fn rect(w: usize, h: usize, (x0, y0, x1, y1): (usize, usize, usize, usize)) -> Vec<bool> {
+        (0..w * h)
+            .map(|i| (x0..x1).contains(&(i % w)) && (y0..y1).contains(&(i / w)))
+            .collect()
+    }
+
+    #[test]
+    fn a_sharp_region_reads_high_and_its_blur_low() {
+        let (w, h) = (320, 256);
+        let inside = rect(w, h, (40, 32, 280, 224));
+        let sharp = region_focus(&checker(w, h, 7, 0), w, h, &inside).unwrap();
+        let soft = region_focus(&checker(w, h, 7, 2), w, h, &inside).unwrap();
+        let softer = region_focus(&checker(w, h, 7, 4), w, h, &inside).unwrap();
+        assert!(sharp > 75.0, "sharp {sharp}");
+        assert!(soft < sharp - 10.0, "soft {soft} sharp {sharp}");
+        assert!(softer < soft - 5.0, "softer {softer} soft {soft}");
+    }
+
+    /// A blurred region in a sharp picture reads as blurred: only what
+    /// is inside it, shrunk off its edge, counts.
+    #[test]
+    fn only_the_region_counts_not_the_sharp_crowd_about_it() {
+        let (w, h) = (320, 256);
+        let inside = rect(w, h, (96, 64, 224, 192));
+        let sharp = checker(w, h, 7, 0);
+        let soft = checker(w, h, 7, 4);
+        let mixed: Vec<f32> = (0..w * h)
+            .map(|i| if inside[i] { soft[i] } else { sharp[i] })
+            .collect();
+        let alone = region_focus(&soft, w, h, &inside).unwrap();
+        let among = region_focus(&mixed, w, h, &inside).unwrap();
+        assert!((alone - among).abs() < 3.0, "alone {alone} among {among}");
+    }
+
+    /// The light does not move it: the same picture at a third of the
+    /// contrast reads the same.
+    #[test]
+    fn the_contrast_does_not_move_the_reading() {
+        let (w, h) = (256, 256);
+        let inside = rect(w, h, (32, 32, 224, 224));
+        let full = checker(w, h, 9, 1);
+        let dim: Vec<f32> = full.iter().map(|v| 20.0 + v / 3.0).collect();
+        let a = region_focus(&full, w, h, &inside).unwrap();
+        let b = region_focus(&dim, w, h, &inside).unwrap();
+        assert!((a - b).abs() < 1.0, "{a} {b}");
+    }
+
+    /// The counted shrink is the square's minimum, read the slow way.
+    #[test]
+    fn the_shrink_is_the_squares_minimum() {
+        let (w, h, r) = (97, 61, 3);
+        let inside: Vec<bool> = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let blob = (x as i32 - 40).pow(2) + (y as i32 - 30).pow(2) < 26 * 26;
+                let hole = (x * 7 + y * 13) % 29 == 0;
+                (blob && !hole) || (70..90).contains(&x) && y < 50
+            })
+            .collect();
+        let bounds = (14, 0, 89, 55);
+        let fast = shrink(&inside, w, h, bounds, r);
+        for y in 0..h {
+            for x in 0..w {
+                let within =
+                    (bounds.0..=bounds.2).contains(&x) && (bounds.1..=bounds.3).contains(&y);
+                let slow = within
+                    && (y.saturating_sub(r)..(y + r + 1).min(h)).all(|yy| {
+                        (x.saturating_sub(r)..(x + r + 1).min(w)).all(|xx| {
+                            let row_within = (bounds.1..=bounds.3).contains(&yy);
+                            row_within && inside[yy * w + xx]
+                        })
+                    });
+                assert_eq!(fast[y * w + x], slow, "{x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_reads_for_no_region_or_a_flat_one() {
+        let (w, h) = (128, 128);
+        assert_eq!(
+            region_focus(&checker(w, h, 7, 0), w, h, &vec![false; w * h]),
+            None
+        );
+        let flat = vec![120.0; w * h];
+        assert_eq!(
+            region_focus(&flat, w, h, &rect(w, h, (8, 8, 120, 120))),
+            None
+        );
+        // A sliver thinner than the shrink.
+        let thin = rect(w, h, (60, 0, 68, 128));
+        assert_eq!(region_focus(&checker(w, h, 7, 0), w, h, &thin), None);
     }
 }

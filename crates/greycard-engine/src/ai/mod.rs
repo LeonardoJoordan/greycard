@@ -142,6 +142,11 @@ pub struct Ai {
     fill_fallback: bool,
     /// The preview of base develop `stamp`, and its luma.
     preview: Option<(u64, Rgb8, Vec<f32>)>,
+    /// The picture the preview was made of, on the export finish's
+    /// device at its full size from the preview's upload, and where its
+    /// samples were: the frame's finish draws from it where its picture
+    /// is that one ([`Ai::take_export_resident`]).
+    export_resident: Option<(usize, greycard_viewport::export::Resident)>,
     embedding: Option<(u64, Embedding)>,
     /// The People model and its phrase table, loaded on the first part.
     sam3: Option<Sam3>,
@@ -365,6 +370,7 @@ impl Ai {
             due_at_512: HashMap::new(),
             fill_fallback: false,
             preview: None,
+            export_resident: None,
             embedding: None,
             sam3: None,
             presets: None,

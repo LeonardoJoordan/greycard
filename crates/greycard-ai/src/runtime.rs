@@ -1284,6 +1284,20 @@ fn init() -> std::result::Result<(), &'static Unavailable> {
         .map(|_| ())
 }
 
+/// WebGPU runs one session at a time in a process. Two sessions run at
+/// once from two threads crashed Dawn ("[CommandEncoder] is already
+/// finished", then a segfault) in an export that ran the Subject and
+/// the focus review's people model side by side (§775). A run on WebGPU,
+/// and a session's build and warm-up there, holds this for its length;
+/// the other providers run as they always have.
+static WEBGPU_TURN: Mutex<()> = Mutex::new(());
+
+/// The process's WebGPU turn, held for as long as the guard lives, when
+/// `provider` is WebGPU; nothing to wait for otherwise.
+pub fn webgpu_turn(provider: Provider) -> Option<std::sync::MutexGuard<'static, ()>> {
+    (provider == Provider::WebGpu).then(|| WEBGPU_TURN.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// A session and the provider it settled on.
 pub struct Loaded {
     pub session: Session,
@@ -1502,7 +1516,10 @@ pub fn open_fixed(
             Some(file) if provider == Provider::CoreMl => file,
             _ => path,
         };
-        let outcome = try_open(file, level, provider, fixed, skip_warm, timed, &mut warm);
+        let outcome = {
+            let _turn = webgpu_turn(provider);
+            try_open(file, level, provider, fixed, skip_warm, timed, &mut warm)
+        };
         if let (Some(r), Some(adapter)) = (remember, &adapter) {
             let entries = entries.get_or_insert_with(|| record::read(r.store_root));
             let recorded = match &outcome {

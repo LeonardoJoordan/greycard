@@ -91,6 +91,15 @@ fn preset_for_target(st: &State, preset: &Preset, c: usize, shot: Option<TempTin
     }
 }
 
+/// The shape of frame `c`'s picture, width over height, where
+/// `preset` carries masks drawn on a known shape and so moves them to
+/// it ([`Preset::reframed`]); not measured otherwise.
+fn target_aspect(st: &mut State, preset: &Preset, c: usize) -> Option<f32> {
+    preset
+        .aspect
+        .and_then(|_| crate::panel::browser::frame_aspect(st, c))
+}
+
 /// `preset` with its tone curve's switch only where the profile list
 /// says the DCP it names carries a curve
 /// (`Camera::keep_tone_curve_if`): laid on a profile with none, the
@@ -486,9 +495,11 @@ fn lay_shifted_over_targets(
                     Some(shifted(preset, s, &current, shot))
                 });
                 let shot = whites.get(&c).copied().flatten();
-                let preset = &preset_for_target(st, own.as_ref().unwrap_or(preset), c, shot);
+                let aspect = target_aspect(st, preset, c);
+                let preset = preset_for_target(st, own.as_ref().unwrap_or(preset), c, shot);
+                let preset = preset.reframed(aspect);
                 st.line_mut(c).is_some_and(|mut line| {
-                    greycard_edit::apply_preset_to_line(&mut line, preset, learned_from, label)
+                    greycard_edit::apply_preset_to_line(&mut line, &preset, learned_from, label)
                 })
             })
             .collect()
@@ -597,8 +608,15 @@ pub(crate) fn sync_onto(
     let Some(from_edit) = source_edit(st, app, from) else {
         return (Synced::default(), Shift::default());
     };
-    // A picture's curve is no choice to carry.
-    let preset = preset_for_curve(st, &Preset::between_frames(&from_edit, choice), from);
+    // A picture's curve is no choice to carry. Its masks carry the
+    // source's shape, so a target of another shape takes them where
+    // the source has them (§774).
+    let aspect = crate::panel::browser::frame_aspect(st, from);
+    let preset = preset_for_curve(
+        st,
+        &Preset::between_frames(&from_edit, choice).with_aspect(aspect),
+        from,
+    );
     // The source's frame is read for its mosaic only when the demosaic
     // goes.
     let preset = if preset.sections.contains(&Section::Demosaic) {
@@ -1321,6 +1339,8 @@ pub(crate) fn apply_preset_to(
     let own = preset_for_curve(st, preset, c);
     let (current_preset, current_left_off) = preset_for_body(st, &own, c, profiles, &probe);
     let (current_preset, current_demosaic_off) = preset_for_mosaic(st, &current_preset, c);
+    let aspect = target_aspect(st, &current_preset, c);
+    let current_preset = current_preset.reframed(aspect).into_owned();
     // The same tail a set's report gives a left-off frame
     // (`preset_onto_words`, through `profile_left_off_words`), built
     // from a `Synced` of one frame so the words are exactly the same
@@ -1686,6 +1706,7 @@ fn copy_of(st: &mut State, app: &App, cell: usize, masks_only: bool) {
     };
     let mut clip = Clipboard::copy(edit, from, frame_name(st, cell));
     clip.masks_only = masks_only;
+    clip.aspect = crate::panel::browser::frame_aspect(st, cell);
     let name = clip.name();
     if masks_only {
         tracing::info!(
@@ -1915,6 +1936,8 @@ fn lay_paste(
         let fits = preset_for_curve(st, preset, c);
         let (fits, left_off) = preset_for_body(st, &fits, c, profiles, &probe);
         let (fits, demosaic_off) = preset_for_mosaic(st, &fits, c);
+        let aspect = target_aspect(st, &fits, c);
+        let fits = fits.reframed(aspect).into_owned();
         current_left_off = left_off;
         current_demosaic_off = demosaic_off;
         let edit = read_edit(app, &st.develop.edit, st.develop.target);

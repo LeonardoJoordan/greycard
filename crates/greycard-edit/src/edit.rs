@@ -671,6 +671,16 @@ impl Edit {
         self.retouch.turn(t);
     }
 
+    /// The masks moved from a picture of one shape onto a picture of
+    /// another ([`mask::Reframed`]): a preset's or a sync's, laid on a
+    /// frame of another shape than the one it was drawn on. The repair
+    /// patches are one picture's own and stay.
+    pub fn reframe(&mut self, r: mask::Reframed) {
+        for a in &mut self.adjustments {
+            a.mask.reframe(r);
+        }
+    }
+
     /// Whether anything here is placed on the picture itself — a
     /// mask's shape, a repair patch — and so has to be carried round
     /// by a turn of the frame rather than merely surviving it.

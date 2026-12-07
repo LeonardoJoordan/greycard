@@ -57,3 +57,62 @@ fn rows(@builtin(global_invocation_id) at: vec3<u32>) {
     fitted[o + 1u] = rgb.y;
     fitted[o + 2u] = rgb.z;
 }
+
+// The output as the viewport takes a picture (`Halves::from_image`):
+// half floats, let in finite as `image::admit` lets them (a NaN to
+// zero, anything past a half's largest held there), alpha zero.
+@group(1) @binding(0) var packed: texture_storage_2d<rgba16float, write>;
+
+const SAMPLE_LIMIT: f32 = 65504.0;
+
+fn admit(v: f32) -> f32 {
+    // By its bits: a shader may take a float compared with itself as
+    // never a NaN.
+    if (bitcast<u32>(v) & 0x7fffffffu) > 0x7f800000u { return 0.0; }
+    return clamp(v, -SAMPLE_LIMIT, SAMPLE_LIMIT);
+}
+
+// `v` rounded to the nearest half float, ties to even, as the CPU's
+// `f16::from_f32` rounds: the device's own conversion on a store may
+// cut toward zero instead. Exact in a half, the store keeps it as it
+// is. `v` is admitted, inside a half's range.
+fn half_rounded(v: f32) -> f32 {
+    let bits = bitcast<u32>(v);
+    let magnitude = bits & 0x7fffffffu;
+    if magnitude < 0x38800000u {
+        // Under a half's smallest normal: whole steps of 2^-24, where
+        // `round` takes a tie to even.
+        return round(v * 16777216.0) / 16777216.0;
+    }
+    // Thirteen bits fewer in the mantissa, a tie to the even one; a
+    // carry goes on into the exponent, as it should.
+    let rounded = (magnitude + 0xfffu + ((magnitude >> 13u) & 1u)) & ~0x1fffu;
+    return bitcast<f32>((bits & 0x80000000u) | rounded);
+}
+
+@compute @workgroup_size(16, 8)
+fn pack(@builtin(global_invocation_id) at: vec3<u32>) {
+    if at.x >= size.output_width || at.y >= size.output_height { return; }
+    let o = (at.y * size.output_width + at.x) * 3u;
+    let rgb = vec3<f32>(
+        half_rounded(admit(fitted[o])),
+        half_rounded(admit(fitted[o + 1u])),
+        half_rounded(admit(fitted[o + 2u])),
+    );
+    textureStore(packed, vec2<i32>(i32(at.x), i32(at.y)), vec4<f32>(rgb, 0.0));
+}
+
+// The input itself, whole, packed as `pack` packs the output: the
+// picture at its full size for the finish to draw from later.
+@compute @workgroup_size(16, 8)
+fn pack_whole(@builtin(global_invocation_id) at: vec3<u32>) {
+    let dims = textureDimensions(packed);
+    if at.x >= dims.x || at.y >= dims.y { return; }
+    let i = (at.y * size.width + at.x) * 3u;
+    let rgb = vec3<f32>(
+        half_rounded(admit(image[i])),
+        half_rounded(admit(image[i + 1u])),
+        half_rounded(admit(image[i + 2u])),
+    );
+    textureStore(packed, vec2<i32>(i32(at.x), i32(at.y)), vec4<f32>(rgb, 0.0));
+}

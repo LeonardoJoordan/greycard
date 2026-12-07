@@ -147,10 +147,13 @@ impl Set {
             .map(|batch| crate::exposure::Frame { batch, index })
     }
 
-    pub(crate) fn reviews_focus(&self) -> bool {
+    /// The set's focus review, when it has one (§775).
+    pub(crate) fn focus_review(
+        &self,
+    ) -> Option<std::sync::Arc<crate::export_selection::Selection>> {
         self.selection
-            .as_ref()
-            .is_some_and(|selection| selection.focus)
+            .clone()
+            .filter(|selection| selection.reviews_focus())
     }
 
     /// The set, each frame into `sub` under its own folder when it has

@@ -35,6 +35,10 @@ pub(crate) struct Clipboard {
     /// the file's, or a version's stem and name, "IMG_0001 (Warm)". Kept
     /// from the copy, since a version's name may change after.
     name: String,
+    /// The shape of the copied frame's picture, width over height, when
+    /// it was measured: a paste onto a frame of another shape moves the
+    /// masks to where this one has them (§774).
+    pub(crate) aspect: Option<f32>,
     /// Copied by a mask row's Copy masks: the paste's sheet opens with
     /// every mask checked and nothing else, rather than as the last
     /// sync or paste had it.
@@ -48,6 +52,7 @@ impl Clipboard {
             edit,
             from,
             name,
+            aspect: None,
             masks_only: false,
         }
     }
@@ -100,7 +105,7 @@ impl Clipboard {
     /// (`preset_fit::curve_fitted`).
     pub(crate) fn preset(&self, choice: &Choice) -> Preset {
         crate::preset_fit::curve_fitted(
-            &Preset::between_frames(&self.edit, choice),
+            &Preset::between_frames(&self.edit, choice).with_aspect(self.aspect),
             &self.from.path,
         )
     }
@@ -151,6 +156,13 @@ impl MaskClip {
             preset: Preset::of_mask(edit, id),
             name,
         })
+    }
+
+    /// The mask as drawn on a picture `aspect` wide over its height: a
+    /// paste onto a frame of another shape moves it there (§774).
+    pub(crate) fn with_aspect(mut self, aspect: Option<f32>) -> Self {
+        self.preset = self.preset.with_aspect(aspect);
+        self
     }
 
     /// The words each pasted frame's history step is recorded with, a

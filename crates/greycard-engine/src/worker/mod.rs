@@ -1129,6 +1129,7 @@ impl FrameDevelop {
         // camera's frame.
         let input = crate::finish::FinishInput {
             camera: None,
+            resident: None,
             ..input
         };
         Ok(FrameDevelop {
@@ -1155,6 +1156,7 @@ impl FrameDevelop {
                 clip_level: f32::INFINITY,
                 kind: Default::default(),
                 camera: None,
+                resident: None,
             },
             left_out: Vec::new(),
         }

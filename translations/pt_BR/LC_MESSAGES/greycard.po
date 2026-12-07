@@ -9217,6 +9217,9 @@ msgstr "Diagnóstico da exportação"
 msgid "Separate photos for focus review"
 msgstr "Separar fotos para revisar o foco"
 
+msgid "Focus strictness"
+msgstr "Rigor do foco"
+
 msgid "Highlight copies · {count}"
 msgstr "Cópias em destaque · {count}"
 

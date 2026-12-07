@@ -113,6 +113,88 @@ impl Turned {
     }
 }
 
+/// A map of placed work from one picture to another: where a point
+/// goes, what a length is multiplied by, and where an angle turns to.
+/// What carries a mask's shapes and a brush's strokes, under a turn of
+/// the frame ([`Turned`]) or onto a picture of another shape
+/// ([`Reframed`]).
+pub trait Carry {
+    /// A point of the picture.
+    fn pos(&self, p: Pos) -> Pos;
+    /// What a length is multiplied by.
+    fn scale(&self) -> f32;
+    /// A radial's angle in degrees.
+    fn angle(&self, degrees: f32) -> f32;
+}
+
+impl Carry for Turned {
+    fn pos(&self, p: Pos) -> Pos {
+        Turned::pos(*self, p)
+    }
+
+    fn scale(&self) -> f32 {
+        Turned::scale(*self)
+    }
+
+    fn angle(&self, degrees: f32) -> f32 {
+        Turned::angle(*self, degrees)
+    }
+}
+
+/// How a mask placed on a picture of one shape lands on a picture of
+/// another: a preset's or a sync's, drawn on a portrait frame and laid
+/// on a landscape one (§774).
+///
+/// A point keeps its place in the picture: as far across its width and
+/// as far down its height. A length keeps its pixels for pictures of
+/// the same short side, and grows with the short side: a radial drawn
+/// round the subject of a portrait frame is the same ellipse round the
+/// subject of a landscape frame of the same camera, rather than half as
+/// big again. An angle is the screen's, and stays.
+///
+/// In width units both ways, as everything placed is: a height is the
+/// aspect's inverse, the short side the smaller of that and one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Reframed {
+    /// What a point's distance down is multiplied by: the old picture's
+    /// width over height, over the new one's.
+    down: f32,
+    /// What a length is multiplied by: the new picture's short side
+    /// over the old one's, in width units.
+    scale: f32,
+}
+
+impl Reframed {
+    /// From a picture whose width over height is `from` to one whose is
+    /// `to`; none where the two are one shape (within a thousandth), or
+    /// either is not a positive number, when nothing moves.
+    pub fn new(from: f32, to: f32) -> Option<Self> {
+        let shape = |a: f32| a.is_finite() && a > 0.0;
+        if !shape(from) || !shape(to) || (from / to - 1.0).abs() < 1e-3 {
+            return None;
+        }
+        let short = |aspect: f32| (1.0 / aspect).min(1.0);
+        Some(Self {
+            down: from / to,
+            scale: short(to) / short(from),
+        })
+    }
+}
+
+impl Carry for Reframed {
+    fn pos(&self, p: Pos) -> Pos {
+        [p[0], p[1] * self.down]
+    }
+
+    fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    fn angle(&self, degrees: f32) -> f32 {
+        degrees
+    }
+}
+
 /// The smallest shape a drag makes, in units of the picture's width:
 /// below it there is nothing to see and nothing to grab hold of, so a
 /// drag that short is a click and a radius that short is that much.
@@ -422,6 +504,12 @@ impl Shape {
         if t.is_identity() {
             return;
         }
+        self.carry(&t);
+    }
+
+    /// This shape moved by `t`, a turn's map or a change of the
+    /// picture's shape: its points, its lengths and its angle.
+    pub fn carry(&mut self, t: &impl Carry) {
         match self {
             Shape::Linear { from, to } => {
                 *from = t.pos(*from);
@@ -440,7 +528,7 @@ impl Shape {
             }
             Shape::Brush { strokes } => {
                 for stroke in strokes {
-                    stroke.turn(t);
+                    stroke.carry(t);
                 }
             }
             Shape::Subject {}
@@ -773,6 +861,13 @@ impl Mask {
         }
         for c in &mut self.components {
             c.shape.turn(t);
+        }
+    }
+
+    /// Every shape moved onto a picture of another shape ([`Reframed`]).
+    pub fn reframe(&mut self, r: Reframed) {
+        for c in &mut self.components {
+            c.shape.carry(&r);
         }
     }
 }
@@ -2807,5 +2902,155 @@ mod tests {
         done.migrate_with_frame(false);
         assert!(!done.needs_frame());
         assert!(!done.to_json().contains("frame_pending"));
+    }
+}
+
+/// A mask carried onto a picture of another shape (§774).
+#[cfg(test)]
+mod reframe_tests {
+    use super::*;
+    use crate::brush::{Op, Stroke};
+
+    /// A mask of the one shape.
+    fn of(shape: Shape) -> Mask {
+        Mask {
+            components: vec![Component {
+                shape,
+                ..Component::default()
+            }],
+            ..Mask::default()
+        }
+    }
+
+    /// The batch preset's radial, as drawn on a portrait frame: below
+    /// the middle, turned, and feathered.
+    fn halo() -> Shape {
+        Shape::Radial {
+            center: [0.5, 0.855],
+            radius: [0.66, 0.88],
+            angle: -67.9454,
+            feather: 0.34,
+        }
+    }
+
+    /// The mask's value at pixel `(x, y)` of a picture `w` pixels wide.
+    fn at_pixel(mask: &Mask, w: f32, (x, y): (f32, f32)) -> f32 {
+        mask.at(x / w, y / w)
+    }
+
+    #[test]
+    fn a_radial_keeps_its_place_and_its_pixels_on_the_other_shape() {
+        let (pw, ph) = (2000.0f32, 3000.0f32);
+        let (lw, lh) = (3000.0f32, 2000.0f32);
+        let portrait = of(halo());
+        let mut landscape = portrait.clone();
+        landscape.reframe(Reframed::new(pw / ph, lw / lh).expect("another shape"));
+        let Shape::Radial { center, angle, .. } = landscape.components[0].shape else {
+            unreachable!()
+        };
+        // As far across and as far down, at the same angle.
+        assert!((center[0] - 0.5).abs() < 1e-6);
+        assert!(
+            (center[1] * lw / lh - 0.855 * pw / ph).abs() < 1e-5,
+            "{center:?}"
+        );
+        assert_eq!(angle, -67.9454);
+        // The same value at the same pixels from the centre, every way
+        // round it: the same ellipse, the same feather.
+        let (pc, lc) = ((0.5 * pw, 0.855 * pw), (center[0] * lw, center[1] * lw));
+        for dy in (-1800..=1800).step_by(150) {
+            for dx in (-1500..=1500).step_by(150) {
+                let (dx, dy) = (dx as f32, dy as f32);
+                let p = at_pixel(&portrait, pw, (pc.0 + dx, pc.1 + dy));
+                let l = at_pixel(&landscape, lw, (lc.0 + dx, lc.1 + dy));
+                assert!((p - l).abs() < 1e-4, "({dx}, {dy}): {p} against {l}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_radial_grows_with_the_short_side() {
+        // A landscape frame of a camera with half as many pixels again
+        // a side: the ellipse drawn on the portrait one, half as big
+        // again in pixels.
+        let mut big = of(halo());
+        big.reframe(Reframed::new(2.0 / 3.0, 4500.0 / 3000.0).expect("another shape"));
+        let Shape::Radial { radius, .. } = big.components[0].shape else {
+            unreachable!()
+        };
+        let pixels = |r: f32, w: f32| r * w;
+        assert!((pixels(radius[0], 4500.0) - 1.5 * pixels(0.66, 2000.0)).abs() < 0.05);
+        assert!((pixels(radius[1], 4500.0) - 1.5 * pixels(0.88, 2000.0)).abs() < 0.05);
+    }
+
+    #[test]
+    fn a_linear_keeps_its_ends_where_they_were_on_the_picture() {
+        // Across the top third of a portrait frame, from the top.
+        let mut sky = of(Shape::Linear {
+            from: [0.5, 0.0],
+            to: [0.5, 0.5],
+        });
+        sky.reframe(Reframed::new(2.0 / 3.0, 1.5).expect("another shape"));
+        let Shape::Linear { from, to } = sky.components[0].shape else {
+            unreachable!()
+        };
+        assert_eq!(from, [0.5, 0.0]);
+        // A third of the landscape frame's height, which is two thirds
+        // of its width.
+        assert!((to[1] - 2.0 / 9.0).abs() < 1e-6, "{to:?}");
+    }
+
+    #[test]
+    fn a_stroke_keeps_its_place_and_its_pixels() {
+        let mut stroke = Stroke::new(Op::Add, 0.05, 0.5, 1.0);
+        stroke.points = vec![[0.25, 1.2], [0.75, 0.3]];
+        let mut brush = of(Shape::Brush {
+            strokes: vec![stroke],
+        });
+        brush.reframe(Reframed::new(2.0 / 3.0, 1.5).expect("another shape"));
+        let Shape::Brush { strokes } = &brush.components[0].shape else {
+            unreachable!()
+        };
+        let s = &strokes[0];
+        // 1.2 widths down a portrait frame is 80% of its height; 80% of
+        // a landscape frame's is 0.533 of its width.
+        assert!((s.points[0][0] - 0.25).abs() < 1e-6);
+        assert!((s.points[0][1] - 0.8 * 2.0 / 3.0).abs() < 1e-6);
+        assert!((s.points[1][1] - 0.2 * 2.0 / 3.0).abs() < 1e-6);
+        // 100 pixels of a 2000-wide frame; 100 of a 3000-wide one.
+        assert!((s.radius * 3000.0 - 100.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_frame_of_the_same_shape_moves_nothing_and_back_is_where_it_was() {
+        assert_eq!(Reframed::new(1.5, 1.5), None);
+        assert_eq!(Reframed::new(1.5, 1.5004), None);
+        assert_eq!(Reframed::new(1.5, 0.0), None);
+        assert_eq!(Reframed::new(f32::NAN, 1.5), None);
+        let drawn = of(halo());
+        let mut there_and_back = drawn.clone();
+        there_and_back.reframe(Reframed::new(2.0 / 3.0, 1.5).unwrap());
+        there_and_back.reframe(Reframed::new(1.5, 2.0 / 3.0).unwrap());
+        let (
+            Shape::Radial {
+                center: a,
+                radius: ra,
+                ..
+            },
+            Shape::Radial {
+                center: b,
+                radius: rb,
+                ..
+            },
+        ) = (
+            &drawn.components[0].shape,
+            &there_and_back.components[0].shape,
+        )
+        else {
+            unreachable!()
+        };
+        for (x, y) in a.iter().chain(ra).zip(b.iter().chain(rb)) {
+            assert!((x - y).abs() < 1e-6, "{a:?} {ra:?} against {b:?} {rb:?}");
+        }
     }
 }

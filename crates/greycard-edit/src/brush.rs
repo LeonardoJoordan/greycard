@@ -136,10 +136,16 @@ impl Stroke {
         if t.is_identity() {
             return;
         }
+        self.carry(&t);
+    }
+
+    /// The stroke moved by `m` ([`crate::mask::Carry`]): its points,
+    /// and its radius by the lengths' scale.
+    pub fn carry(&mut self, m: &impl crate::mask::Carry) {
         for p in &mut self.points {
-            *p = t.pos(*p);
+            *p = m.pos(*p);
         }
-        self.radius *= t.scale();
+        self.radius *= m.scale();
     }
 }
 

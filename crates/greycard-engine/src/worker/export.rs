@@ -100,7 +100,9 @@ pub(super) struct Unwritten {
     /// whatever size it is written at.
     developed: u64,
     pub(super) review_exposure: bool,
-    pub(super) focus: Option<crate::export_selection::Reading>,
+    /// The focus review's reading, on its way from the thread reading it
+    /// beside the finish; the writer waits for it (§775).
+    pub(super) focus: Option<std::sync::mpsc::Receiver<Option<crate::export_selection::Reading>>>,
     /// The file already encoded, where the frame was
     /// ([`Self::encode_ahead`]): the writer has only to write it, and
     /// the pixels are let go of.
@@ -238,7 +240,7 @@ pub(super) fn export_other(
     settings: &greycard_render::export::Settings,
     path: &std::path::Path,
     exposure: Option<exposure::Frame<'_>>,
-    review_focus: bool,
+    focus: Option<Arc<crate::export_selection::Selection>>,
 ) -> Result<(Edit, Unwritten, Vec<String>), String> {
     let _frame = diagnostics::span("render_serial", Some(&frame.source));
     let (input, metadata) = timed_open(&frame.source).map_err(|e| format!("{e:#}"))?;
@@ -254,7 +256,7 @@ pub(super) fn export_other(
         settings,
         path,
         exposure,
-        review_focus,
+        focus,
     )
 }
 
@@ -271,7 +273,7 @@ pub(super) fn export_pipelined(
     deliver: &Deliver,
     settings: &greycard_render::export::Settings,
     exposure: Option<exposure::Frame<'_>>,
-    review_focus: bool,
+    focus: Option<Arc<crate::export_selection::Selection>>,
 ) -> Option<(Edit, Unwritten)> {
     let _frame = diagnostics::span("render_pipeline", Some(&frame.source));
     // Key the mask to the source about to be decoded. A replacement
@@ -298,18 +300,8 @@ pub(super) fn export_pipelined(
     let mut ai = Ai::new();
     ai.use_export_subject(subject, print);
     let (edit, unwritten, left_out) = export_decoded(
-        frame,
-        decoded,
-        &mut ai,
-        None,
-        lenses,
-        &mut None,
-        finisher,
-        deliver,
-        settings,
-        &frame.out,
-        exposure,
-        review_focus,
+        frame, decoded, &mut ai, None, lenses, &mut None, finisher, deliver, settings, &frame.out,
+        exposure, focus,
     )
     .ok()?;
     let mut unwritten = unwritten;
@@ -332,7 +324,7 @@ fn export_decoded(
     settings: &greycard_render::export::Settings,
     path: &std::path::Path,
     exposure: Option<exposure::Frame<'_>>,
-    review_focus: bool,
+    focus: Option<Arc<crate::export_selection::Selection>>,
 ) -> Result<(Edit, Unwritten, Vec<String>), String> {
     let edit = seeded(&frame.edit, frame.seed_blend, Some(&input));
     ai.forget(Some(frame.source.clone()));
@@ -354,16 +346,35 @@ fn export_decoded(
     )?;
     drop(develop);
     left_out.extend(lens_words);
-    let focus = if review_focus {
-        let _focus = diagnostics::span("focus_review_score", Some(&frame.source));
-        models
-            .preset_subject_mask(&finish)
-            .0
-            .and_then(|(raster, inverted)| {
-                crate::export_selection::read_focus(&image, &raster, inverted, &metadata)
+    // The focus review reads the develop on a thread of its own, beside
+    // the finish and the file's encoding: its model waits on the card,
+    // and only the writer needs its answer (§775).
+    let focus = focus.map(|selection| {
+        let (image, source) = (image.clone(), frame.source.clone());
+        let (answer, reading) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("greycard focus review".into())
+            .spawn(move || {
+                let _focus = diagnostics::span("focus_review_score", Some(&source));
+                let read = selection.read_focus(&image);
+                drop(image);
+                tracing::debug!(
+                    target: "focus_review",
+                    "{}: {:?}",
+                    source.display(),
+                    read.as_ref().map(|r| &r.people)
+                );
+                let _ = answer.send(read);
             })
-    } else {
-        None
+            .map(|_| reading)
+    });
+    let focus = match focus {
+        Some(Ok(reading)) => Some(reading),
+        Some(Err(e)) => {
+            tracing::warn!("export focus review: no thread to read the frame on: {e}");
+            None
+        }
+        None => None,
     };
     let mut render_edit = edit.clone();
     let mut review_exposure = false;
@@ -574,12 +585,24 @@ pub(super) fn walk_for_export(
     left_out.extend(super::masks::look_left_out(edit));
     left_out.extend(masks);
     let mut walked = walked;
+    // The picture the masks were made on is on the finish's device
+    // whole already, from the models' preview of it: where it is the
+    // picture the walk ends at, the finish draws from there. The same
+    // allocation, held by the walk from the preview to here, so the
+    // same samples.
+    let resident = match (&walked.taps.masks, &walked.buf) {
+        (Some((_, base)), Buf::Working(image)) if Arc::ptr_eq(base, image) => {
+            models.take_export_resident(image)
+        }
+        _ => None,
+    };
     // Neither is read by the finish: the base the masks were made on,
     // and the sharpen's blend, which the viewport alone paints.
     walked.taps.masks = None;
     walked.sharpen_mask = None;
     let mut finish = walked.finish_input();
     finish.camera = facts.camera();
+    finish.resident = resident;
     let Buf::Working(image) = walked.buf else {
         unreachable!("an export's walk ends at a picture in memory")
     };

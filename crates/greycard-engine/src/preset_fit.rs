@@ -162,6 +162,18 @@ pub fn as_shot_through(
 /// take that to mean the blend was seeded already. A preset that
 /// changes nothing records and writes nothing. True when the sidecar
 /// was written.
+/// The shape of `file`'s developed picture under the frame's turn
+/// `turn`, width over height: what the masks a preset carries are
+/// moved to ([`Preset::reframed`], §774). From the file's header
+/// through a memory map, no pixel decoded, as the window's
+/// `header_shape` reads it; none where the header says nothing.
+pub fn frame_aspect(file: &Path, turn: u8) -> Option<f32> {
+    let (w, h) = greycard_core::decode::stance_path(file)
+        .ok()?
+        .shown_size(turn % 4)?;
+    (w > 0 && h > 0).then(|| w as f32 / h as f32)
+}
+
 pub fn preset_at_start(
     sidecar: &mut Sidecar,
     version: Option<&str>,
@@ -174,6 +186,9 @@ pub fn preset_at_start(
         tracing::warn!("{}: {e}; the preset is not laid", file.display());
         return false;
     }
+    // Its masks moved to the frame's shape where it is another (§774).
+    let aspect = preset.aspect.and_then(|_| frame_aspect(file, sidecar.turn));
+    let preset = &preset.reframed(aspect);
     let Some(mut line) = sidecar.line_mut(version) else {
         return false;
     };
@@ -243,6 +258,65 @@ mod tests {
         ));
         assert_eq!(sidecar.current_label(), None);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+        greycard_core::testing::remove_dir_retry(&dir);
+    }
+
+    /// A preset whose radial was drawn on a portrait frame, laid at the
+    /// start on a portrait and a landscape JPEG (§774): the portrait's
+    /// lands as drawn, the landscape's as far down its height and as
+    /// many pixels across, rather than under its bottom edge.
+    #[test]
+    fn a_preset_at_start_moves_its_masks_to_the_frame_s_shape() {
+        use greycard_edit::mask::{Component, Mask, Shape};
+        let dir = std::env::temp_dir().join(format!("greycard-fit-shape-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut drawn = greycard_edit::Edit::default();
+        drawn.adjustments.push(greycard_edit::Adjustment {
+            id: 1,
+            mask: Mask {
+                components: vec![Component {
+                    shape: Shape::Radial {
+                        center: [0.5, 0.855],
+                        radius: [0.66, 0.88],
+                        angle: -67.9454,
+                        feather: 0.34,
+                    },
+                    ..Component::default()
+                }],
+                ..Mask::default()
+            },
+            ..greycard_edit::Adjustment::default()
+        });
+        let preset =
+            Preset::from_edit("Halo", &drawn, &[Section::Adjustments]).with_aspect(Some(2.0 / 3.0));
+        let laid = |name: &str, (w, h): (u32, u32)| {
+            let file = dir.join(name);
+            image::RgbImage::from_pixel(w, h, image::Rgb([90, 90, 90]))
+                .save(&file)
+                .unwrap();
+            assert_eq!(frame_aspect(&file, 0), Some(w as f32 / h as f32));
+            let mut sidecar = Sidecar::default();
+            let beside = Some(greycard_edit::Placement::Beside);
+            assert!(preset_at_start(&mut sidecar, None, &file, &preset, beside));
+            match sidecar.current().adjustments[0].mask.components[0].shape {
+                Shape::Radial { center, radius, .. } => (center, radius),
+                _ => unreachable!(),
+            }
+        };
+        let (center, radius) = laid("portrait.jpg", (200, 300));
+        assert_eq!((center, radius), ([0.5, 0.855], [0.66, 0.88]));
+        let (center, radius) = laid("landscape.jpg", (300, 200));
+        // 57% down, as on the portrait frame.
+        assert!((center[1] * 1.5 - 0.855 / 1.5).abs() < 1e-5, "{center:?}");
+        // 132 by 176 pixels, as on the portrait frame.
+        assert!(
+            (radius[0] * 300.0 - 0.66 * 200.0).abs() < 1e-3,
+            "{radius:?}"
+        );
+        assert!(
+            (radius[1] * 300.0 - 0.88 * 200.0).abs() < 1e-3,
+            "{radius:?}"
+        );
         greycard_core::testing::remove_dir_retry(&dir);
     }
 

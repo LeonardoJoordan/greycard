@@ -4124,6 +4124,7 @@ export component App inherits Window {
     in-out property <bool> job-group-games;
     in-out property <bool> job-prefix-capture-time;
     in-out property <bool> job-review-focus;
+    in-out property <float> job-focus-strictness: 50;
     in property <string> job-settings-error;
     in property <string> job-format-summary;
     in property <string> job-export-mark-image;
@@ -7202,6 +7203,7 @@ export component App inherits Window {
         group-games <=> root.job-group-games;
         prefix-capture-time <=> root.job-prefix-capture-time;
         review-focus <=> root.job-review-focus;
+        focus-strictness <=> root.job-focus-strictness;
         export => { root.job-settings-save(); }
         frame-width <=> root.frame-width;
         frame-height <=> root.frame-height;

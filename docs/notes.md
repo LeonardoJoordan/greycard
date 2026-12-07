@@ -784,3 +784,6 @@ in its section; the roadmap and the changelog only point at it.
 - [§770. A camera's stars pick the highlights](notes/770-a-cameras-stars-pick-the-highlights.md) (2026-12-06)
 - [§771. The export's Subject on TensorRT](notes/771-the-export-subject-on-tensorrt.md) (2026-12-06)
 - [§772. A batch's finish on the viewport's shader](notes/772-a-batchs-finish-on-the-viewports-shader.md) (2026-12-06)
+- [§773. A batch's frame stays on the card](notes/773-a-batchs-frame-stays-on-the-card.md) (2026-12-06)
+- [§774. A preset's masks keep their place on another shape](notes/774-a-presets-masks-keep-their-place-on-another-shape.md) (2026-12-06)
+- [§775. Unfocused frames into their own folder](notes/775-unfocused-frames-into-their-own-folder.md) (2026-12-06)

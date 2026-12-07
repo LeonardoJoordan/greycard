@@ -28,6 +28,10 @@ pub struct FinishInput {
     /// which frames an edit with no crop; none where the camera framed
     /// all of it, or where the caller frames the picture its own way.
     pub camera: Option<greycard_edit::geometry::Crop>,
+    /// The picture on the export finish's device already, where it is
+    /// there (made beside the models' preview): drawn from with no
+    /// upload.
+    pub resident: Option<greycard_viewport::export::Resident>,
 }
 
 impl Walked {
@@ -49,6 +53,7 @@ impl Walked {
             clip_level: self.meta.clip_level,
             kind: self.meta.source,
             camera: None,
+            resident: None,
         }
     }
 }
@@ -167,13 +172,33 @@ pub fn finish_file_with(
 /// CPU: for a comparison of the two, or a device that draws wrong.
 pub const CPU_FINISH: &str = "GREYCARD_EXPORT_CPU_FINISH";
 
+/// How many of the shader's renderers a batch export keeps, 1 to 8,
+/// in place of [`FINISHERS`].
+pub const FINISHERS_VAR: &str = "GREYCARD_EXPORT_GPU_FINISHERS";
+
+/// The renderers a batch export finishes on side by side: a frame's
+/// upload, its read back and the copies on either side of them take
+/// longer than its draw, so one frame's overlap another's.
+const FINISHERS: usize = 3;
+
+fn finishers() -> usize {
+    std::env::var(FINISHERS_VAR)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| (1..=8).contains(n))
+        .unwrap_or(FINISHERS)
+}
+
 /// The viewport's shader as a batch export's finish
 /// (`greycard_viewport::export`), shared by the frames in flight: each
-/// makes its frame ready on its own thread and they take turns at the
-/// device. Let go of when the device fails, and every frame after
-/// finishes on the CPU, as one it does not take does.
+/// makes its frame ready on its own thread, then takes a free renderer
+/// of [`finishers`] for its draw, waiting for one where none is. Let go
+/// of when the device fails, and every frame after finishes on the
+/// CPU, as one it does not take does.
 pub struct GpuFinish {
-    finisher: std::sync::Mutex<Option<greycard_viewport::export::Finisher>>,
+    free: std::sync::Mutex<Vec<greycard_viewport::export::Finisher>>,
+    returned: std::sync::Condvar,
+    failed: std::sync::atomic::AtomicBool,
     most_side: u32,
 }
 
@@ -185,19 +210,76 @@ impl GpuFinish {
             tracing::info!("export: finishing on the CPU, as {CPU_FINISH} asks");
             return None;
         }
-        match greycard_viewport::export::Finisher::new(gpu.device(), gpu.queue()) {
-            Ok(finisher) => {
-                tracing::info!("export: finishing on {}", gpu.name());
-                Some(Self {
-                    most_side: finisher.most_side(),
-                    finisher: std::sync::Mutex::new(Some(finisher)),
-                })
-            }
-            Err(e) => {
-                tracing::warn!("export: finishing on the CPU, the GPU's finish failed: {e:#}");
-                None
+        Self::with(gpu, finishers())
+    }
+
+    /// One of `count` renderers on `gpu`'s device, or as many of them
+    /// as it builds; none where it builds none.
+    fn with(gpu: &greycard_gpu::Context, count: usize) -> Option<Self> {
+        let started = std::time::Instant::now();
+        let mut free = Vec::new();
+        for _ in 0..count {
+            match greycard_viewport::export::Finisher::new(gpu.device(), gpu.queue()) {
+                Ok(finisher) => free.push(finisher),
+                Err(e) if free.is_empty() => {
+                    tracing::warn!("export: finishing on the CPU, the GPU's finish failed: {e:#}");
+                    return None;
+                }
+                Err(e) => {
+                    tracing::warn!("export: {} of the GPU's finishers: {e:#}", free.len());
+                    break;
+                }
             }
         }
+        tracing::info!(
+            "export: finishing on {}, {} side by side, ready in {:.2} s",
+            gpu.name(),
+            free.len(),
+            started.elapsed().as_secs_f64()
+        );
+        Some(Self {
+            most_side: free[0].most_side(),
+            free: std::sync::Mutex::new(free),
+            returned: std::sync::Condvar::new(),
+            failed: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// A free renderer, waited for; none once the device has failed.
+    fn take(&self) -> Option<greycard_viewport::export::Finisher> {
+        use std::sync::atomic::Ordering;
+        let mut free = self.free.lock().ok()?;
+        loop {
+            if self.failed.load(Ordering::Acquire) {
+                return None;
+            }
+            if let Some(finisher) = free.pop() {
+                return Some(finisher);
+            }
+            free = self.returned.wait(free).ok()?;
+        }
+    }
+
+    /// `finisher` back for the next frame; let go of where the device
+    /// failed while it drew.
+    fn give(&self, finisher: greycard_viewport::export::Finisher) {
+        if let Ok(mut free) = self.free.lock()
+            && !self.failed.load(std::sync::atomic::Ordering::Acquire)
+        {
+            free.push(finisher);
+        }
+        self.returned.notify_one();
+    }
+
+    /// Every renderer let go of after a device's failure, and the
+    /// frames waiting for one woken to finish on the CPU.
+    fn fail(&self) {
+        self.failed
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Ok(mut free) = self.free.lock() {
+            free.clear();
+        }
+        self.returned.notify_all();
     }
 
     /// What [`render`] makes of `image`, drawn by the shader; none
@@ -236,25 +318,150 @@ impl GpuFinish {
             white: input.white.as_ref(),
             planes,
         };
-        let prepared = match greycard_viewport::export::prepare(&frame, self.most_side) {
+        // Drawn from the picture on the device already, where it is
+        // there: no half floats made and nothing uploaded.
+        if let Some(resident) = &input.resident {
+            let prepared =
+                greycard_viewport::export::prepare_resident(&frame, resident, self.most_side);
+            return self.draw_with(prepared, ["queue_gpu_finish", "gpu_finish_kept"], |f, p| {
+                f.draw_resident(resident, p)
+            });
+        }
+        self.draw_frame(&frame, ["queue_gpu_finish", "gpu_finish"])
+    }
+
+    /// What a learned model is shown of `edit` over `fitted`, the
+    /// develop made smaller from `source` (its full size): the CPU's
+    /// `export::render_framed` under [`export::model_view`], drawn by the
+    /// shader. None where the shader does not take it or the device
+    /// has failed, and the caller draws it on the CPU.
+    pub fn model_preview(
+        &self,
+        fitted: &WorkingImage,
+        edit: &Edit,
+        kind: Source,
+        source: (u32, u32),
+    ) -> Option<export::Rendered> {
+        let (edit, settings) = export::model_view(edit, None);
+        let loader = greycard_edit_io::Stores::user();
+        let learned = std::collections::HashMap::new();
+        let frame = greycard_viewport::export::Frame {
+            image: fitted,
+            edit: &edit,
+            loader: &loader,
+            source,
+            settings: &settings,
+            learned: &learned,
+            // No guide plane, as the CPU's preview has none: what a
+            // mask is drawn around takes no stop.
+            guide: None,
+            kind,
+            white: None,
+            planes: None,
+        };
+        self.draw_frame(&frame, ["queue_gpu_preview_finish", "gpu_preview_finish"])
+    }
+
+    /// What a learned model is shown of `edit` over `image`, the whole
+    /// develop: [`Self::model_preview`] of it made `size` by the CPU's
+    /// Lanczos, the resize done on the device and drawn from there.
+    /// With `keep_whole`, `image` too, on the device whole from the same
+    /// upload, for the frame's finish ([`FinishInput::resident`]). None
+    /// where the device does not take it or has failed, and the caller
+    /// makes it the other way.
+    pub fn model_preview_resized(
+        &self,
+        image: &WorkingImage,
+        size: (u32, u32),
+        edit: &Edit,
+        kind: Source,
+        keep_whole: bool,
+    ) -> Option<(
+        export::Rendered,
+        Option<greycard_viewport::export::Resident>,
+    )> {
+        let (edit, settings) = export::model_view(edit, None);
+        let loader = greycard_edit_io::Stores::user();
+        let learned = std::collections::HashMap::new();
+        let frame = greycard_viewport::export::Frame {
+            image,
+            edit: &edit,
+            loader: &loader,
+            source: (image.width as u32, image.height as u32),
+            settings: &settings,
+            learned: &learned,
+            guide: None,
+            kind,
+            white: None,
+            planes: None,
+        };
+        let prepared = greycard_viewport::export::prepare_resized(&frame, size, self.most_side);
+        self.draw_with(prepared, ["queue_gpu_preview", "gpu_preview"], |f, p| {
+            f.draw_resized(image, p, greycard_render::lanczos::taps, keep_whole)
+        })
+    }
+
+    /// `frame` prepared off the device and drawn on it, under the
+    /// spans `spans` names for the wait and the draw.
+    fn draw_frame(
+        &self,
+        frame: &greycard_viewport::export::Frame<'_>,
+        spans: [&'static str; 2],
+    ) -> Option<export::Rendered> {
+        let prepared = greycard_viewport::export::prepare(frame, self.most_side);
+        self.draw_with(prepared, spans, |f, p| f.draw(p))
+    }
+
+    /// `prepared` drawn by `draw` on a free renderer, under the spans
+    /// `spans` names for the wait and the draw. A device's failure
+    /// leaves the finisher behind: the CPU finishes from then. A
+    /// picture the device does not take (`greycard_gpu::Error::Unsupported`)
+    /// leaves the frame alone to the CPU.
+    fn draw_with<T>(
+        &self,
+        prepared: Result<
+            greycard_viewport::export::Prepared<'_>,
+            greycard_viewport::export::Refused,
+        >,
+        spans: [&'static str; 2],
+        draw: impl FnOnce(
+            &mut greycard_viewport::export::Finisher,
+            &greycard_viewport::export::Prepared<'_>,
+        ) -> anyhow::Result<T>,
+    ) -> Option<T> {
+        let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(why) => {
                 tracing::debug!("export: the CPU finishes this frame: {why:?}");
                 return None;
             }
         };
-        let waiting = crate::export_diagnostics::span("queue_gpu_finish", None);
-        let mut held = self.finisher.lock().ok()?;
+        let waiting = crate::export_diagnostics::span(spans[0], None);
+        let mut finisher = self.take()?;
         drop(waiting);
-        let finisher = held.as_mut()?;
-        let _drawing = crate::export_diagnostics::span("gpu_finish", None);
-        match finisher.draw(&prepared) {
-            Ok(rendered) => Some(rendered),
+        let drawing = crate::export_diagnostics::span(spans[1], None);
+        let drawn = draw(&mut finisher, &prepared);
+        drop(drawing);
+        match drawn {
+            Ok(rendered) => {
+                self.give(finisher);
+                Some(rendered)
+            }
+            Err(e)
+                if matches!(
+                    e.downcast_ref::<greycard_gpu::Error>(),
+                    Some(greycard_gpu::Error::Unsupported(_))
+                ) =>
+            {
+                tracing::debug!("export: the CPU finishes this frame: {e:#}");
+                self.give(finisher);
+                None
+            }
             Err(e) => {
                 tracing::warn!(
                     "export: the GPU's finish failed, the CPU finishes from here: {e:#}"
                 );
-                *held = None;
+                self.fail();
                 None
             }
         }
@@ -293,6 +500,7 @@ mod tests {
             clip_level: f32::INFINITY,
             kind: Source::Display,
             camera: None,
+            resident: None,
         }
     }
 
@@ -545,5 +753,105 @@ mod tests {
         let s = render(&image, &edit, &input(w, h), &sharpened).unwrap();
         assert_eq!((s.width, s.height), (out.width, out.height));
         assert!(pixels(&s) != p);
+    }
+    /// Six frames at a time on three renderers, each frame taking one
+    /// while the others draw: every frame is the CPU's, at its own size
+    /// under an edit placed on the frame, and the models' preview of it
+    /// two thirds the size with the mixer on; and every renderer is
+    /// back once they are done.
+    #[test]
+    fn frames_finished_side_by_side_are_the_cpus() {
+        let Ok(ctx) = greycard_gpu::Context::own() else {
+            return;
+        };
+        let Some(gpu) = GpuFinish::with(&ctx, 3) else {
+            return;
+        };
+        let (w, h) = (240, 160);
+        let image = ramp(w, h);
+        let fitted = ramp(160, 107);
+        let mut edit = placed();
+        edit.mixer.hue[2] = 0.3;
+        edit.mixer.saturation[5] = -0.4;
+        let settings = export::Settings::default();
+        let cpu = render(&image, &edit, &input(w, h), &settings).unwrap();
+        let (view, view_settings) = export::model_view(&edit, None);
+        let cpu_preview = export::render_framed(
+            &fitted,
+            w as f32,
+            w as f32,
+            &view,
+            &greycard_edit_io::Stores::user(),
+            (w as u32, h as u32),
+            &view_settings,
+            &std::collections::HashMap::new(),
+            f32::INFINITY,
+            None,
+            Source::Display,
+            None,
+            None,
+        );
+        // The whole develop made smaller to the fitted size and then
+        // finished, as the CPU's preview of it is.
+        let size = export::fit_size(w, h, Some(160)).expect("made smaller");
+        let (_, sized_settings) = export::model_view(&edit, Some(160));
+        let cpu_resized = export::render_framed(
+            &image,
+            w as f32,
+            w as f32,
+            &view,
+            &greycard_edit_io::Stores::user(),
+            (w as u32, h as u32),
+            &sized_settings,
+            &std::collections::HashMap::new(),
+            f32::INFINITY,
+            None,
+            Source::Display,
+            None,
+            None,
+        );
+        let close = |gpu: &export::Rendered, cpu: &export::Rendered| {
+            assert_eq!((gpu.width, gpu.height), (cpu.width, cpu.height));
+            let (g, c) = (pixels(gpu), pixels(cpu));
+            let diffs: Vec<u8> = g.iter().zip(c).map(|(a, b)| a.abs_diff(*b)).collect();
+            let mean = diffs.iter().map(|&d| f64::from(d)).sum::<f64>() / diffs.len() as f64;
+            let most = diffs.iter().copied().max().unwrap_or(0);
+            assert!(mean < 0.25 && most <= 4, "mean {mean}, most {most}");
+        };
+        std::thread::scope(|s| {
+            for _ in 0..6 {
+                s.spawn(|| {
+                    for _ in 0..3 {
+                        let full = gpu
+                            .render(&image, &edit, &input(w, h), &settings)
+                            .expect("a frame the GPU draws");
+                        close(&full, &cpu);
+                        let preview = gpu
+                            .model_preview(&fitted, &edit, Source::Display, (w as u32, h as u32))
+                            .expect("a preview the GPU draws");
+                        close(&preview, &cpu_preview);
+                        let (resized, resident) = gpu
+                            .model_preview_resized(&image, size, &edit, Source::Display, true)
+                            .expect("a preview the GPU resizes and draws");
+                        close(&resized, &cpu_resized);
+                        // The frame's finish drawn from the picture kept
+                        // on the device: the uploaded one's, exactly.
+                        let kept = gpu
+                            .render(
+                                &image,
+                                &edit,
+                                &FinishInput {
+                                    resident,
+                                    ..input(w, h)
+                                },
+                                &settings,
+                            )
+                            .expect("a frame the GPU draws from its picture");
+                        assert!(pixels(&kept) == pixels(&full), "the same finish");
+                    }
+                });
+            }
+        });
+        assert_eq!(gpu.free.lock().unwrap().len(), 3, "every renderer back");
     }
 }

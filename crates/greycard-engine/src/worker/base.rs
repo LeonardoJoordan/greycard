@@ -324,6 +324,16 @@ impl<'a> WorkerModels<'a> {
         }
     }
 
+    /// The picture the models' preview was made of, on the export
+    /// finish's device already, where it is `image`
+    /// ([`Ai::take_export_resident`]).
+    pub(super) fn take_export_resident(
+        &mut self,
+        image: &WorkingImage,
+    ) -> Option<greycard_viewport::export::Resident> {
+        self.ai.take_export_resident(image)
+    }
+
     pub(super) fn preset_subject_mask(
         &self,
         finish: &crate::finish::FinishInput,

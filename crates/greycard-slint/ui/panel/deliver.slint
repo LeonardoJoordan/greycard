@@ -57,6 +57,8 @@ export component ExportSheet inherits Rectangle {
     in-out property <bool> group-games;
     in-out property <bool> prefix-capture-time;
     in-out property <bool> review-focus;
+    /// How strict the focus review is, nought to a hundred (§775).
+    in-out property <float> focus-strictness: 50;
     in property <string> job-settings-error;
     in property <string> file-name;
     /// The frames selected: two or more are exported as a set, into a
@@ -388,6 +390,19 @@ export component ExportSheet inherits Rectangle {
                         if root.job-mode: Toggle {
                             label: @tr("Separate photos for focus review");
                             checked <=> root.review-focus;
+                        }
+                        // 0 sends only a deep blur to the review, 100
+                        // keeps only a crisp frame with the rest.
+                        if root.job-mode && root.review-focus: EditSlider {
+                            label: @tr("Focus strictness");
+                            label-width: root.label-column;
+                            minimum: 0;
+                            maximum: 100;
+                            default: 50;
+                            step: 1;
+                            steps: Steps.whole;
+                            value <=> root.focus-strictness;
+                            text: round(root.focus-strictness);
                         }
                         HorizontalLayout {
                             spacing: Theme.space-2;

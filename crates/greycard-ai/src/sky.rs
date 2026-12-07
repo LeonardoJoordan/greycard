@@ -170,6 +170,7 @@ impl Sky {
             return Err(Error::Shape(format!("{} input values", planes.len())));
         }
         let input = Tensor::from_array(([1usize, 3, SIZE, SIZE], planes))?;
+        let _turn = runtime::webgpu_turn(self.loaded.provider);
         let outputs = self
             .loaded
             .session

@@ -319,6 +319,7 @@ fn read_settings(app: &App) -> Options {
         group_games: app.get_job_group_games(),
         prefix_capture_time: app.get_job_prefix_capture_time(),
         review_focus: app.get_job_review_focus(),
+        focus_strictness: app.get_job_focus_strictness().round().clamp(0.0, 100.0) as u8,
     }
 }
 
@@ -352,6 +353,7 @@ fn show_settings(app: &App, options: &Options) {
     app.set_job_group_games(options.group_games);
     app.set_job_prefix_capture_time(options.prefix_capture_time);
     app.set_job_review_focus(options.review_focus);
+    app.set_job_focus_strictness(f32::from(options.focus_strictness));
 }
 
 fn show_format_summary(app: &App, options: &Options) {

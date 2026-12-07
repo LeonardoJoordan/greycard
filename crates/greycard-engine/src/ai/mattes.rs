@@ -28,6 +28,9 @@ pub(crate) struct ExportSubject {
     worker: Option<JoinHandle<()>>,
     gpu_refiner: Option<Mutex<Option<greycard_gpu::MaskRefiner>>>,
     preview_resizer: Option<Mutex<Option<greycard_gpu::PreviewResizer>>>,
+    /// The export's finish on the shader, which draws the preview the
+    /// model sees where it draws the frames.
+    finish: Option<Arc<crate::finish::GpuFinish>>,
 }
 
 impl ExportSubject {
@@ -35,6 +38,7 @@ impl ExportSubject {
         session: Option<Subject>,
         store: Store,
         gpu: Option<&greycard_gpu::Context>,
+        finish: Option<Arc<crate::finish::GpuFinish>>,
     ) -> std::io::Result<Self> {
         let gpu_refiner = gpu.and_then(|ctx| match greycard_gpu::MaskRefiner::new(ctx) {
             Ok(refiner) => {
@@ -82,7 +86,59 @@ impl ExportSubject {
             worker: Some(worker),
             gpu_refiner,
             preview_resizer,
+            finish,
         })
+    }
+
+    /// The model's preview of `edit` over `image`, the whole develop,
+    /// made and drawn by the export's shader in one go: resized on the
+    /// device where it is past the preview's long side, nothing read
+    /// back before the preview. None where it has no shader, or the
+    /// shader leaves this one to the other ways.
+    /// With the preview, `image` itself where it was put on the device
+    /// whole from the same upload, for the frame's finish.
+    pub(super) fn whole_preview(
+        &self,
+        image: &WorkingImage,
+        edit: &Edit,
+        kind: greycard_render::finish::Source,
+    ) -> Option<(Rgb8, Option<greycard_viewport::export::Resident>)> {
+        let finish = self.finish.as_ref()?;
+        let source = (image.width as u32, image.height as u32);
+        let (rendered, resident) =
+            match greycard_render::export::fit_size(image.width, image.height, Some(PREVIEW)) {
+                Some(size) => finish.model_preview_resized(image, size, edit, kind, true)?,
+                None => (finish.model_preview(image, edit, kind, source)?, None),
+            };
+        let greycard_render::export::Pixels::Eight(data) = rendered.pixels else {
+            return None;
+        };
+        let rgb = Rgb8::new(rendered.width as usize, rendered.height as usize, data);
+        Some((rgb, resident))
+    }
+
+    /// The model's preview of `edit` over `fitted` (the develop made
+    /// smaller from `source`), drawn by the export's shader; none where
+    /// it has none, or it leaves this one to the CPU.
+    pub(super) fn finish_preview(
+        &self,
+        fitted: &WorkingImage,
+        edit: &Edit,
+        kind: greycard_render::finish::Source,
+        source: (u32, u32),
+    ) -> Option<Rgb8> {
+        let rendered = self
+            .finish
+            .as_ref()?
+            .model_preview(fitted, edit, kind, source)?;
+        let greycard_render::export::Pixels::Eight(data) = rendered.pixels else {
+            return None;
+        };
+        Some(Rgb8::new(
+            rendered.width as usize,
+            rendered.height as usize,
+            data,
+        ))
     }
 
     pub(super) fn uses_gpu_mask_cache(&self) -> bool {
@@ -250,7 +306,7 @@ impl ExportSubject {
 /// pointed at it when it is on the machine); WebGPU otherwise. The
 /// model is the WebGPU rewrite either way: the same function, and on
 /// TensorRT nearer the CPU's answer than on WebGPU (§771).
-fn export_providers() -> Vec<Provider> {
+pub(crate) fn export_providers() -> Vec<Provider> {
     if Provider::TensorRt.is_available() {
         vec![Provider::TensorRt, Provider::Cuda]
     } else {
@@ -312,6 +368,19 @@ pub struct SkyReport {
 impl Ai {
     pub(crate) fn use_export_subject(&mut self, subject: Arc<ExportSubject>, print: Print) {
         self.export_subject = Some((subject, print));
+    }
+
+    /// The picture the model's preview was made of, on the export
+    /// finish's device already, where it is `image` (the same samples):
+    /// for the frame's finish to draw from with no upload. Taken.
+    pub(crate) fn take_export_resident(
+        &mut self,
+        image: &WorkingImage,
+    ) -> Option<greycard_viewport::export::Resident> {
+        let (at, resident) = self.export_resident.take()?;
+        (at == image.data.as_ptr() as usize
+            && resident.size() == (image.width as u32, image.height as u32))
+            .then_some(resident)
     }
 
     /// An export can borrow the editor's existing WebGPU session.

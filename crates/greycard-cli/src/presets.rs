@@ -122,9 +122,15 @@ pub(crate) fn presets(
                     entry.preset.name
                 );
             }
-            // The tone curve's switch only on a DCP that carries one.
+            // The tone curve's switch only on a DCP that carries one; its
+            // masks moved to the frame's shape where it is another (§774).
+            let aspect = entry
+                .preset
+                .aspect
+                .and_then(|_| greycard_engine::preset_fit::frame_aspect(file, sidecar.turn));
             let edit = entry
                 .preset
+                .reframed(aspect)
                 .settled(&greycard_edit_io::Stores::user())
                 .applied(sidecar.current());
             let label = greycard_edit::history::preset_label(&entry.preset.name);

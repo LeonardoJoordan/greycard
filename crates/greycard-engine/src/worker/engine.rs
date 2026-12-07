@@ -1075,7 +1075,7 @@ pub(super) fn run(
                                 &set.settings,
                                 &path,
                                 set.exposure_at(index),
-                                set.reviews_focus(),
+                                set.focus_review(),
                             );
                             other.lend_parts(&mut ai);
                             written.map(|(edit, unwritten, left_out)| {
@@ -1257,9 +1257,13 @@ pub(super) fn run(
                         let mut path = path;
                         let mut unwritten = unwritten;
                         let mut review = false;
+                        let reading = unwritten
+                            .focus
+                            .take()
+                            .and_then(|answer| answer.recv().ok().flatten());
                         if let Some((selection, source)) =
                             selection.as_deref().zip(source.as_deref())
-                            && let Some(reading) = unwritten.focus
+                            && let Some(reading) = &reading
                             && selection.review(source, reading)
                         {
                             use crate::export_selection::FOCUS_REVIEW;

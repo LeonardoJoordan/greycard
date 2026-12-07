@@ -51,6 +51,12 @@ greycard-ai = { path = "../greycard-ai", features = ["testing"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 greycard-ai = { path = "../greycard-ai", features = ["tensorrt"] }
 
+# The process's allocator, keeping what it frees for the next frame's
+# pictures rather than handing it back to the system (§773). Not on
+# MSVC, which it does not build for.
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = "0.6"
+
 [features]
 # Nikon High Efficiency raws; off by default, see greycard-core.
 nikon-he = ["greycard-core/nikon-he"]

@@ -1,5 +1,14 @@
 # greycard
 
+> **This is a fork** of [jessolmstead/greycard](https://github.com/jessolmstead/greycard),
+> modified by LeonardoJoordan from December 2026 for one workflow:
+> exporting batches of thousands of camera JPEGs from sports events with
+> Subject and Background masks, on an NVIDIA card with TensorRT. It
+> keeps the batch's frames on the GPU, can put unfocused frames in a
+> folder of their own (§775), and carries a preset's masks onto frames
+> of another shape (§774). It follows upstream now and then, not on
+> every release. For the editor itself, use the original.
+
 A professional raw photo editor with accurate color, for Linux, macOS
 and Windows. Fast, and open source.
 

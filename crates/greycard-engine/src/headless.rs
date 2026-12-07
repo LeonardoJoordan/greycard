@@ -122,6 +122,12 @@ pub struct Plan {
     /// placed on it waits on a shape nothing can measure (§724). Each
     /// is a frame that failed, as one that will not decode is.
     pub waiting: Vec<(String, String)>,
+    /// The frames with stars here, and those rated here at all, at no
+    /// stars too: a focus review keeps the first with the rest, and
+    /// reads the camera's stars only for frames outside the second, as
+    /// an export job does (§770, §775).
+    pub rated: Vec<PathBuf>,
+    pub rated_here: Vec<PathBuf>,
 }
 
 /// What came of a run.
@@ -297,6 +303,7 @@ pub fn plan(
 
     let mut frames = Vec::with_capacity(rows.len());
     let mut waiting = Vec::new();
+    let (mut rated, mut rated_here) = (Vec::new(), Vec::new());
     for &i in &rows {
         let source = files[i].clone();
         let held = greycard_library::held::from_disk(
@@ -381,6 +388,12 @@ pub fn plan(
         if i == first || req.all || several {
             req.overrides.apply(&mut edit);
         }
+        if sidecar.meta.rating >= 1 {
+            rated.push(source.clone());
+        }
+        if sidecar.meta.rating >= 1 || !sidecar.meta_at.rating.is_unset() {
+            rated_here.push(source.clone());
+        }
         frames.push(queue::Frame {
             source,
             edit,
@@ -442,6 +455,8 @@ pub fn plan(
         xmp: req.xmp_sidecars || remembered.xmp_sidecars,
         index,
         waiting,
+        rated,
+        rated_here,
     })
 }
 
@@ -476,6 +491,29 @@ pub struct Progress {
 
 pub fn run_with_progress(plan: Plan, lent: Lent, progress: impl FnMut(Progress)) -> Finished {
     run_with_options(plan, lent, None, None, || false, progress)
+}
+
+/// [`run`] with a focus review at `strictness`, nought to a hundred
+/// (§775): each unfocused frame written into `desfocadas` in the
+/// folder rather than with the rest. With how many went there. A run
+/// to one file reviews nothing.
+pub fn run_reviewing_focus(plan: Plan, lent: Lent, strictness: u8) -> (Finished, usize) {
+    let selection = plan
+        .folder
+        .clone()
+        .and_then(|root| {
+            crate::export_selection::Selection::new(
+                root,
+                plan.rated.clone(),
+                plan.rated_here.clone(),
+                false,
+                Some(strictness),
+            )
+        })
+        .map(Arc::new);
+    let finished = run_with_options(plan, lent, None, selection.clone(), || false, |_| {});
+    let reviewed = selection.map_or(0, |selection| selection.summary().1);
+    (finished, reviewed)
 }
 
 pub(crate) fn run_with_options(
@@ -538,6 +576,8 @@ fn run_on(
         xmp,
         index,
         waiting,
+        rated: _,
+        rated_here: _,
     } = plan;
     tracing::info!("{}", lent_line(&lent));
     let total = frames.len();

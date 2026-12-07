@@ -61,6 +61,9 @@ impl Destination {
     }
 }
 
+/// The focus review's strictness unless asked otherwise (§775).
+pub use crate::export_selection::DEFAULT_STRICTNESS as DEFAULT_FOCUS_STRICTNESS;
+
 pub(crate) fn create_folder(path: &Path) -> Result<()> {
     match fs::create_dir(path) {
         Ok(()) => {}
@@ -80,6 +83,8 @@ pub struct Options {
     pub group_games: bool,
     pub prefix_capture_time: bool,
     pub review_focus: bool,
+    /// How strict the focus review is, nought to a hundred (§775).
+    pub focus_strictness: u8,
 }
 
 impl Default for Options {
@@ -93,6 +98,7 @@ impl Default for Options {
             group_games: false,
             prefix_capture_time: false,
             review_focus: false,
+            focus_strictness: crate::export_selection::DEFAULT_STRICTNESS,
         }
     }
 }
@@ -210,6 +216,7 @@ pub fn run(dir: &Path, lent: impl FnOnce() -> headless::Lent) -> Result<u8> {
             "group_games": job.options.group_games,
             "prefix_capture_time": job.options.prefix_capture_time,
             "review_focus": job.options.review_focus,
+            "focus_strictness": job.options.focus_strictness,
             "rated_sources": job.rated_sources.len(),
             "rated_here": job.rated_here.len(),
         })
@@ -307,7 +314,9 @@ fn run_job(
         job.rated_sources,
         job.rated_here,
         job.options.group_games,
-        job.options.review_focus,
+        job.options
+            .review_focus
+            .then_some(job.options.focus_strictness),
     )
     .map(Arc::new);
     let mut frames = job.frames;
@@ -397,6 +406,9 @@ fn run_job(
         xmp: job.xmp && job.workspace.is_none(),
         index: greycard_library::Library::user_path(),
         waiting,
+        // The job's selection holds them already.
+        rated: Vec::new(),
+        rated_here: Vec::new(),
     };
     let mut last = None;
     let context = {

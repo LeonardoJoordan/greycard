@@ -1026,33 +1026,22 @@ impl Ai {
     ) {
         if self.preview.as_ref().is_none_or(|p| p.0 != stamp) {
             let start = self.export_subject.as_ref().map(|_| Instant::now());
-            let fitted = self
+            // Resized and drawn on the device in one go, where the
+            // export has its shader, the picture kept there whole for
+            // the frame's finish; else resized on the device and drawn
+            // after, or all of it on the CPU.
+            self.export_resident = None;
+            let rgb = match self
                 .export_subject
                 .as_ref()
-                .and_then(|(export, _)| export.resize_preview(image, self.file.as_deref()));
-            let finish = start.map(|_| Instant::now());
-            let _finish =
-                crate::export_diagnostics::span("finish_subject_preview", self.file.as_deref());
-            let rgb = if let Some(fitted) = fitted.as_ref() {
-                display_sized(
-                    fitted,
-                    edit,
-                    kind,
-                    None,
-                    (image.width as u32, image.height as u32),
-                )
-            } else {
-                preview(image, edit, kind)
-            };
-            let luma = rgb.luma();
-            if let Some(finish) = finish
-                && fitted.is_some()
+                .and_then(|(export, _)| export.whole_preview(image, edit, kind))
             {
-                tracing::debug!(
-                    "export Subject: preview finishing {:.1} ms",
-                    finish.elapsed().as_secs_f64() * 1e3,
-                );
-            }
+                Some((rgb, resident)) => {
+                    self.export_resident = resident.map(|r| (image.data.as_ptr() as usize, r));
+                    rgb
+                }
+                None => self.preview_in_steps(image, edit, kind),
+            };
             if let Some(start) = start {
                 tracing::debug!(
                     "export Subject: preview {:.1} ms, frame {}",
@@ -1064,10 +1053,36 @@ impl Ai {
                         .to_string_lossy(),
                 );
             }
+            let luma = rgb.luma();
             self.preview = Some((stamp, rgb, luma));
             self.embedding = None;
             self.encodings.clear();
             self.people = None;
+        }
+    }
+
+    /// The preview resized first, on the device where the export has
+    /// it, and then drawn, by the export's shader where it takes it.
+    fn preview_in_steps(
+        &self,
+        image: &WorkingImage,
+        edit: &Edit,
+        kind: greycard_render::finish::Source,
+    ) -> Rgb8 {
+        let fitted = self
+            .export_subject
+            .as_ref()
+            .and_then(|(export, _)| export.resize_preview(image, self.file.as_deref()));
+        let _finish =
+            crate::export_diagnostics::span("finish_subject_preview", self.file.as_deref());
+        let source = (image.width as u32, image.height as u32);
+        if let Some(fitted) = fitted.as_ref() {
+            self.export_subject
+                .as_ref()
+                .and_then(|(export, _)| export.finish_preview(fitted, edit, kind, source))
+                .unwrap_or_else(|| display_sized(fitted, edit, kind, None, source))
+        } else {
+            preview(image, edit, kind)
         }
     }
 }
@@ -1127,22 +1142,7 @@ fn display_sized(
     long_edge: Option<u32>,
     source: (u32, u32),
 ) -> Rgb8 {
-    let mut edit = edit.clone();
-    edit.adjustments.clear();
-    edit.geometry = Default::default();
-    edit.vignette = Default::default();
-    edit.grain = Default::default();
-    edit.output_sharpen = Default::default();
-    let settings = greycard_render::export::Settings {
-        format: greycard_render::export::Format::Jpeg,
-        long_edge,
-        space: greycard_render::export::Space::Srgb,
-        // The models see the picture as it is, not sharpened for a
-        // screen.
-        sharpen: greycard_render::export::Sharpen::Off,
-        model_input: true,
-        ..Default::default()
-    };
+    let (edit, settings) = greycard_render::export::model_view(edit, long_edge);
     // No guide plane: the models see a picture the tone equalizer's
     // shifts read the pixel's own luminance for, as they did before
     // the tone equalizer. What a mask is drawn around takes no stop.

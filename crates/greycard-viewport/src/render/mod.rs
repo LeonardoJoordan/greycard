@@ -352,6 +352,10 @@ pub struct Renderer {
     /// Working space to the output's, rows: the export's space, so
     /// the viewport shows what the export will hold.
     output: [[f32; 3]; 3],
+    /// A texel of the source in full-size develop pixels, which the
+    /// hue's mean box is scaled by (`finish::local_ab_at`): one but for
+    /// an export's picture made smaller ([`Self::set_reach`]).
+    mean_reach: f32,
     oklab: greycard_render::finish::Oklab,
     scopes: Scopes,
     /// What the target holds: the size and the view it was drawn
@@ -716,6 +720,7 @@ impl Renderer {
             frame_range: Self::TYPICAL_RANGE,
             look,
             output,
+            mean_reach: 1.0,
             oklab: greycard_render::finish::Oklab::for_working_space(),
         }
     }

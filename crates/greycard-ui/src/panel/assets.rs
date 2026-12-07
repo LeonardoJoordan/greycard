@@ -2220,8 +2220,13 @@ pub(crate) fn install(app: &App, state: &Rc<Shared>, worker: &Rc<Worker>) {
                 read_edit(&app, &st.develop.edit, st.develop.target),
                 st.open_mosaic().kind(),
             );
-            // A picture's display curve is no choice to keep.
-            let mut preset = Preset::from_choice(&name, &edit, &choice);
+            // A picture's display curve is no choice to keep. Its masks
+            // keep the frame's shape, so a frame of another shape takes
+            // them where this one has them (§774).
+            let aspect = st
+                .current
+                .and_then(|c| crate::panel::browser::frame_aspect(&mut st, c));
+            let mut preset = Preset::from_choice(&name, &edit, &choice).with_aspect(aspect);
             if let Some(path) = st.current.and_then(|c| st.path_at(c)) {
                 preset = crate::preset_fit::curve_fitted(&preset, path);
             }

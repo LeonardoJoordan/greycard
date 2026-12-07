@@ -15,6 +15,11 @@ design note behind it.
 - A merge of Fujifilm X-Trans frames takes the learned denoiser, each
   tier's X-Trans network
   ([§756](https://github.com/jessolmstead/greycard/blob/master/docs/notes/756-the-learned-denoiser-in-a-merge-of-x-trans-frames.md)).
+- A preset, sync or paste keeps its masks where they were on a frame
+  of another shape: a radial drawn on a vertical frame sits in the
+  same place, at the same size, on a horizontal one. Presets saved
+  from now on record the frame's shape; older ones are laid as before
+  ([§774](https://github.com/jessolmstead/greycard/blob/master/docs/notes/774-a-presets-masks-keep-their-place-on-another-shape.md)).
 
 ### Install
 
@@ -29,6 +34,11 @@ design note behind it.
   current state, and the snapshots, and shrinks the sidecar
   (discussion 167,
   [§760](https://github.com/jessolmstead/greycard/blob/master/docs/notes/760-clear-history.md)).
+- A batch export can put the copies of frames where no person is in
+  focus under `desfocadas/` in the export folder, at a strictness
+  from 0 to 100; a frame with stars always goes with the rest. Also
+  `--separate-unfocused` on the command line
+  ([§775](https://github.com/jessolmstead/greycard/blob/master/docs/notes/775-unfocused-frames-into-their-own-folder.md)).
 
 ### Speed
 
@@ -37,6 +47,12 @@ design note behind it.
   frames with Subject and Background masks in 6 minutes instead of 17
   on an RTX 5070, the files within a fraction of a level of the CPU's
   ([§772](https://github.com/jessolmstead/greycard/blob/master/docs/notes/772-a-batchs-finish-on-the-viewports-shader.md)).
+- A batch export of JPEGs with Subject or Background masks makes the
+  model's preview on the GPU and finishes each frame from the picture
+  it uploaded for it, and the export worker keeps the memory it frees
+  for the next frame: 240 small frames in 19 s instead of 34 on an
+  RTX 5070, the files within a hundredth of a level
+  ([§773](https://github.com/jessolmstead/greycard/blob/master/docs/notes/773-a-batchs-frame-stays-on-the-card.md)).
 - On Linux with an NVIDIA card, an export's Subject and Background
   masks run on TensorRT when ONNX Runtime's NVIDIA build is in
   `~/.local/share/greycard/nvidia`: a mask in 28 ms instead of 286 on

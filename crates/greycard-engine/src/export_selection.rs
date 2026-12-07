@@ -1,20 +1,27 @@
-//! Subject sharpness from the existing export mask, and the job's two extra destinations.
+//! The export's focus review (§775), and the job's two extra
+//! destinations: the rated frames copied into `destaque`, and the
+//! unfocused ones written into `desfocadas` instead of with the rest.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use chrono::NaiveDateTime;
-use greycard_core::{decode::RawMetadata, image::WorkingImage, output::OnExists, sharpness};
-use greycard_edit::brush::Raster;
+use greycard_ai::Rgb8;
+use greycard_ai::people::People;
+use greycard_ai::sky::Sky;
+use greycard_core::{color, image::WorkingImage, output::OnExists, sharpness};
 
 pub(crate) const HIGHLIGHTS: &str = "destaque";
-pub(crate) const FOCUS_REVIEW: &str = "Revisar foco";
+pub(crate) const FOCUS_REVIEW: &str = "desfocadas";
+
+/// The strictness a review takes unless asked otherwise: the one the
+/// rule was fitted at (§775).
+pub const DEFAULT_STRICTNESS: u8 = 50;
 
 pub(crate) struct Selection {
-    pub(crate) focus: bool,
+    focus: Option<Focus>,
     copy_highlights: bool,
     root: PathBuf,
     rated: HashSet<PathBuf>,
@@ -23,54 +30,95 @@ pub(crate) struct Selection {
     rated_here: HashSet<PathBuf>,
     /// Whether the camera rated each frame asked about, read once.
     camera: Mutex<HashMap<PathBuf, bool>>,
-    recent: Mutex<VecDeque<(PathBuf, Reading)>>,
     highlights: AtomicUsize,
     reviews: AtomicUsize,
     errors: Mutex<Vec<String>>,
+}
+
+/// A focus review: how strict, and the people model, loaded at the
+/// first frame read and kept for the job (or the reason it would not
+/// load, so it is tried once).
+struct Focus {
+    strictness: u8,
+    model: Mutex<Option<Result<Sky, String>>>,
 }
 
 impl Selection {
     /// `rated`, the frames with stars here; `rated_here`, those rated
     /// here at all. Any other frame is rated as its camera rated it, in
     /// the JPEG's own XMP, since a camera's stars are only ever read
-    /// for a frame this export copies.
+    /// for a frame this export copies or reviews. `focus`, the review's
+    /// strictness, nought to a hundred, when the job reviews focus.
     pub(crate) fn new(
         root: PathBuf,
         rated: Vec<PathBuf>,
         rated_here: Vec<PathBuf>,
         copy_highlights: bool,
-        focus: bool,
+        focus: Option<u8>,
     ) -> Option<Self> {
-        (focus || copy_highlights).then(|| Self {
-            focus,
+        (focus.is_some() || copy_highlights).then(|| Self {
+            focus: focus.map(|strictness| Focus {
+                strictness: strictness.min(100),
+                model: Mutex::default(),
+            }),
             copy_highlights,
             root,
             rated: rated.into_iter().collect(),
             rated_here: rated_here.into_iter().collect(),
             camera: Mutex::default(),
-            recent: Mutex::default(),
             highlights: AtomicUsize::new(0),
             reviews: AtomicUsize::new(0),
             errors: Mutex::default(),
         })
     }
 
-    pub(crate) fn review(&self, source: &Path, reading: Reading) -> bool {
-        // The writer sees frames in order. Keep only nearby, similar-sized
-        // observations from the same source folder and game.
-        let group = source
-            .parent()
-            .unwrap_or(Path::new(""))
-            .join(crate::export_job::game_code(source).unwrap_or_default());
-        let mut recent = self.recent.lock().expect("recent focus readings");
-        let markedly_softer = recent
-            .iter()
-            .any(|(key, earlier)| key == &group && reading.markedly_softer_than(earlier));
-        recent.push_back((group, reading));
-        if recent.len() > 8 {
-            recent.pop_front();
+    pub(crate) fn reviews_focus(&self) -> bool {
+        self.focus.is_some()
+    }
+
+    /// Whether `source`, read as `reading`, is written into the focus
+    /// review rather than with the rest: unfocused at the job's
+    /// strictness, and without stars.
+    pub(crate) fn review(&self, source: &Path, reading: &Reading) -> bool {
+        self.focus
+            .as_ref()
+            .is_some_and(|focus| reading.unfocused(focus.strictness))
+            && !self.is_rated(source)
+    }
+
+    /// `image`, the frame's develop, turned as it is shown, read for the
+    /// review: its people found and each one's focus measured. None
+    /// where the job reviews no focus, or the people model will not
+    /// run: the frame then goes out with the rest.
+    pub(crate) fn read_focus(&self, image: &WorkingImage) -> Option<Reading> {
+        use crate::export_diagnostics::span;
+        let focus = self.focus.as_ref()?;
+        let input = span("focus_people_input", None);
+        let boxed = greycard_ai::sky::letterbox(&model_picture(image));
+        let content = (boxed.width, boxed.height);
+        drop(input);
+        let logits = {
+            let _waiting = span("focus_people_model", None);
+            let mut model = focus.model.lock().expect("focus review model");
+            match model.get_or_insert_with(load_people) {
+                Ok(session) => session.logits(boxed.planes),
+                Err(_) => return None,
+            }
+        };
+        match logits {
+            Ok(logits) => {
+                let _measure = span("focus_measure", None);
+                Some(Reading::of(
+                    image,
+                    &greycard_ai::people::people(&logits, content),
+                    sharp_at(focus.strictness),
+                ))
+            }
+            Err(e) => {
+                tracing::warn!("export focus review: the people model failed on a frame: {e}");
+                None
+            }
         }
-        markedly_softer && !self.is_rated(source)
     }
 
     /// Whether `source` has stars: its own here, or, never rated here,
@@ -171,187 +219,443 @@ impl Selection {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+/// The people model, on the providers the export's Subject runs on.
+fn load_people() -> Result<Sky, String> {
+    let loaded = greycard_ai::store::Store::user()
+        .map_err(|e| e.to_string())
+        .and_then(|store| {
+            Sky::load(&store, &crate::ai::export_providers()).map_err(|e| e.to_string())
+        });
+    match &loaded {
+        Ok(session) => tracing::info!(
+            "export focus review: people model on {}",
+            session.provider().name()
+        ),
+        Err(e) => tracing::warn!(
+            "export focus review: the people model would not load, so no frame is reviewed: {e}"
+        ),
+    }
+    loaded
+}
+
+/// The long edge the focus is measured at: a whole factor down, so a
+/// frame of 24 megapixels and one of 6 are read at about one scale
+/// (the rule was fitted on 3024 by 2016 read at half, §775), and a high
+/// ISO's grain is averaged down.
+const MEASURE_EDGE: usize = 1512;
+
+/// The people measured, the largest first.
+const MEASURED_PEOPLE: usize = 8;
+
+/// The share of the picture the largest person must cover for the frame
+/// to have a subject; under it (a start line's crowd, a street from
+/// above) it has none.
+const MAIN_SHARE: f32 = 0.01;
+
+/// The share of the picture a person must cover to weigh in the rescue
+/// of a frame whose largest is soft, on either side; a smaller one is
+/// not measured.
+const COUNTED_SHARE: f32 = 0.005;
+
+/// How much of the picture the clearly sharp people must cover, against
+/// the soft ones, to stand for a frame whose largest is soft: a runner
+/// behind clear of the one blurred in front, not one small sharp face in
+/// a blurred crowd.
+const RESCUE_SHARE: f32 = 0.15;
+
+/// The focus the largest person must read for the frame to be in
+/// focus: this plus [`SHARP_PER_POINT`] for each point of strictness
+/// (54 at 50, the middle of the gap the samples left between the soft
+/// largest and the sharp, §775).
+const SHARP_AT_NOUGHT: f32 = 34.0;
+const SHARP_PER_POINT: f32 = 0.4;
+
+/// How much sharper than that another person must read to count as
+/// clearly sharp in the rescue: a runner behind, clear past the one
+/// blurred in front.
+const RESCUE_ABOVE: f32 = 15.0;
+
+/// The focus the largest person must read at `strictness`.
+fn sharp_at(strictness: u8) -> f32 {
+    SHARP_AT_NOUGHT + SHARP_PER_POINT * f32::from(strictness.min(100))
+}
+
+/// The sRGB encoding, linear nought to one in, eight-bit levels out,
+/// by a table: the review encodes a few million values a frame, and
+/// the curve's power is most of their cost.
+fn encoded(linear: f32) -> f32 {
+    const STEPS: usize = 16384;
+    static TABLE: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        (0..STEPS)
+            .map(|i| color::srgb_encode(i as f32 / (STEPS - 1) as f32) * 255.0)
+            .collect()
+    });
+    table[(linear.clamp(0.0, 1.0) * (STEPS - 1) as f32).round() as usize]
+}
+
+/// `image` encoded to eight bits for the people model: a whole factor
+/// down to the model's square or a little over (its letterbox takes
+/// the rest), each block read at its middle two by two.
+fn model_picture(image: &WorkingImage) -> Rgb8 {
+    let f = (image.width.max(image.height) / greycard_ai::sky::SIZE).max(1);
+    let (w, h) = ((image.width / f).max(1), (image.height / f).max(1));
+    let take = f.min(2);
+    let skip = (f - take) / 2;
+    let n = (take * take) as f32;
+    let mut data = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        for x in 0..w {
+            let mut sum = [0.0f32; 3];
+            for yy in y * f + skip..(y * f + skip + take).min(image.height) {
+                let row = &image.data[yy * image.width * 3..(yy + 1) * image.width * 3];
+                for xx in x * f + skip..(x * f + skip + take).min(image.width) {
+                    for c in 0..3 {
+                        sum[c] += row[xx * 3 + c];
+                    }
+                }
+            }
+            for v in sum {
+                data.push(encoded(v / n).round() as u8);
+            }
+        }
+    }
+    Rgb8::new(w, h, data)
+}
+
+/// One person of a reading: the share of the picture they cover, and
+/// their focus, nought to a hundred (none where no tile of them reads:
+/// a blur so deep it leaves nothing but flat tiles).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Seen {
+    pub(crate) share: f32,
+    pub(crate) focus: Option<f32>,
+}
+
+/// A frame's people, the largest first, as the review reads them.
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Reading {
-    taken: i64,
-    body: f32,
-    around: f32,
-    center: (usize, usize),
-    size: (usize, usize),
-    stride: usize,
+    pub(crate) people: Vec<Seen>,
 }
 
 impl Reading {
-    fn markedly_softer_than(&self, earlier: &Self) -> bool {
-        let similar = |a: usize, b: usize| a.min(b) * 3 >= a.max(b) * 2;
-        self.taken.abs_diff(earlier.taken) <= 2
-            && self.stride == earlier.stride
-            && similar(self.size.0, earlier.size.0)
-            && similar(self.size.1, earlier.size.1)
-            && self.center.0.abs_diff(earlier.center.0) <= self.size.0 / 2
-            && self.center.1.abs_diff(earlier.center.1) <= self.size.1 / 2
-            // Energy is squared. Require a large loss both from the
-            // nearby subject and from the background in this frame.
-            && self.body < earlier.body * 0.30
-            && earlier.body > earlier.around * 0.60
-            && self.body < self.around * 0.35
-            && self.around >= 0.001
-    }
-}
-
-pub(crate) fn read_focus(
-    image: &WorkingImage,
-    raster: &Raster,
-    inverted: bool,
-    metadata: &RawMetadata,
-) -> Option<Reading> {
-    let date = metadata
-        .exif
-        .date_time_original
-        .as_deref()
-        .or(metadata.exif.create_date.as_deref())?;
-    let taken = NaiveDateTime::parse_from_str(date.get(..19)?, "%Y:%m:%d %H:%M:%S")
-        .ok()?
-        .and_utc()
-        .timestamp();
-    measure(image, raster, inverted, taken)
-}
-
-fn measure(image: &WorkingImage, raster: &Raster, inverted: bool, taken: i64) -> Option<Reading> {
-    const GRID: usize = 40;
-    const MAX_EDGE: usize = 640;
-    if image.width < 120 || image.height < 120 || raster.data().is_empty() {
-        return None;
-    }
-    let mask = |x: usize, y: usize| {
-        let mx = x * raster.width / image.width;
-        let my = y * raster.height / image.height;
-        let value = raster.data()[my * raster.width + mx];
-        if inverted { 255 - value } else { value }
-    };
-    let (mut left, mut top, mut right, mut bottom) = (image.width, image.height, 0, 0);
-    for gy in 0..GRID {
-        let y = (2 * gy + 1) * image.height / (2 * GRID);
-        for gx in 0..GRID {
-            let x = (2 * gx + 1) * image.width / (2 * GRID);
-            if mask(x, y) >= 225 {
-                left = left.min(x);
-                right = right.max(x);
-                top = top.min(y);
-                bottom = bottom.max(y);
-            }
+    /// The focus of each of `people` over `image` of [`COUNTED_SHARE`]
+    /// or more, the largest first: the luma at [`MEASURE_EDGE`], each
+    /// person's cells brought to it, and [`sharpness::region_focus`]
+    /// over them. A largest reading `sharp` or over decides the frame
+    /// alone, so the rest are not measured.
+    fn of(image: &WorkingImage, people: &People, sharp: f32) -> Self {
+        let f =
+            ((image.width.max(image.height) as f32 / MEASURE_EDGE as f32).round() as usize).max(1);
+        let (w, h) = (image.width / f, image.height / f);
+        let measured = people
+            .persons
+            .iter()
+            .take(MEASURED_PEOPLE)
+            .filter(|p| p.share >= COUNTED_SHARE);
+        let tiny = w < sharpness::REGION_TILE || h < sharpness::REGION_TILE || people.width == 0;
+        if tiny {
+            return Self {
+                people: measured
+                    .map(|p| Seen {
+                        share: p.share,
+                        focus: None,
+                    })
+                    .collect(),
+            };
         }
-    }
-    let size = (right.checked_sub(left)?, bottom.checked_sub(top)?);
-    if size.0 < 100 || size.1 < 120 {
-        return None;
-    }
-    let center = (left + size.0 / 2, top + size.1 / 2);
-    let (px, py) = (size.0 / 6, size.1 / 6);
-    left = left.saturating_sub(px);
-    top = top.saturating_sub(py);
-    right = (right + px).min(image.width - 1);
-    bottom = (bottom + py).min(image.height - 1);
-    let stride = (right - left + 1)
-        .max(bottom - top + 1)
-        .div_ceil(MAX_EDGE)
-        .max(image.width.max(image.height).div_ceil(1536));
-    let (width, height) = ((right - left) / stride + 1, (bottom - top) / stride + 1);
-    if width < 9 || height < 9 {
-        return None;
-    }
-    let mut log = Vec::with_capacity(width * height);
-    let mut labels = Vec::with_capacity(width * height);
-    for row in 0..height {
-        for col in 0..width {
-            let (x, y) = (left + col * stride, top + row * stride);
-            let [r, g, b] = image.pixel(x, y);
-            let luminance = 0.2627 * r + 0.6780 * g + 0.0593 * b;
-            log.push((luminance.max(0.0) + 0.03125).log2());
-            labels.push(match mask(x, y) {
-                225..=255 => 1,
-                0..=30 => 2,
-                _ => 0,
+        // Each column and row of the luma's grid, on the people's.
+        let columns: Vec<usize> = (0..w)
+            .map(|x| (x * people.width / w).min(people.width - 1))
+            .collect();
+        let rows: Vec<usize> = (0..h)
+            .map(|y| (y * people.height / h).min(people.height - 1))
+            .collect();
+        let mut luma = Luma::new(image, f, w, h);
+        let mut seen = Vec::new();
+        for person in measured {
+            let focus =
+                cell_bounds(&person.cells, people.width).and_then(|(cx0, cy0, cx1, cy1)| {
+                    let x0 = columns.partition_point(|&c| c < cx0);
+                    let x1 = columns.partition_point(|&c| c <= cx1).saturating_sub(1);
+                    let y0 = rows.partition_point(|&c| c < cy0);
+                    let y1 = rows.partition_point(|&c| c <= cy1).saturating_sub(1);
+                    if x0 > x1 || y0 > y1 {
+                        return None;
+                    }
+                    let mut inside = vec![false; w * h];
+                    for y in y0..=y1 {
+                        let cells = &person.cells[rows[y] * people.width..][..people.width];
+                        for x in x0..=x1 {
+                            inside[y * w + x] = cells[columns[x]];
+                        }
+                    }
+                    luma.fill((x0, y0, x1, y1));
+                    sharpness::region_focus(&luma.values, w, h, &inside)
+                });
+            let first = seen.is_empty();
+            seen.push(Seen {
+                share: person.share,
+                focus,
             });
-        }
-    }
-    let energy = sharpness::of_plane(&log, width, height, 1);
-    let (mut body, mut around) = (Vec::new(), Vec::new());
-    for y in 2..height - 2 {
-        for x in 2..width - 2 {
-            let i = y * width + x;
-            let label = labels[i];
-            // Ignore the outline, which can be sharp even when the
-            // player's face and clothing are soft.
-            if label == 0
-                || [i - 2, i + 2, i - 2 * width, i + 2 * width]
-                    .into_iter()
-                    .any(|p| labels[p] != label)
-            {
-                continue;
-            }
-            if label == 1 {
-                body.push(energy[i]);
-            } else {
-                around.push(energy[i]);
+            if first && focus.is_some_and(|f| f >= sharp) {
+                break;
             }
         }
+        Self { people: seen }
     }
-    let level = |values: &mut [f32]| {
-        let n = values.len();
-        (n >= 1024).then(|| {
-            *values
-                .select_nth_unstable_by((n - 1) * 95 / 100, f32::total_cmp)
-                .1
-        })
-    };
-    Some(Reading {
-        taken,
-        body: level(&mut body)?,
-        around: level(&mut around)?,
-        center,
-        size,
-        stride,
-    })
+
+    /// Whether the frame is out of focus at `strictness`: no subject
+    /// (no person, or the largest under [`MAIN_SHARE`]), or the largest
+    /// soft and the people clearly sharp ([`RESCUE_ABOVE`]) covering
+    /// less than [`RESCUE_SHARE`] of what the soft ones cover, each
+    /// counted from [`COUNTED_SHARE`].
+    pub(crate) fn unfocused(&self, strictness: u8) -> bool {
+        let sharp = sharp_at(strictness);
+        let Some(main) = self.people.first().filter(|p| p.share >= MAIN_SHARE) else {
+            return true;
+        };
+        if main.focus.is_some_and(|f| f >= sharp) {
+            return false;
+        }
+        let counted = || self.people.iter().filter(|p| p.share >= COUNTED_SHARE);
+        let clear: f32 = counted()
+            .filter(|p| p.focus.is_some_and(|f| f >= sharp + RESCUE_ABOVE))
+            .map(|p| p.share)
+            .sum();
+        let soft: f32 = counted()
+            .filter(|p| p.focus.is_none_or(|f| f < sharp))
+            .map(|p| p.share)
+            .sum();
+        !(clear > 0.0 && clear >= RESCUE_SHARE * soft)
+    }
+}
+
+/// The first and last column and row of the cells set, on a grid
+/// `width` across.
+fn cell_bounds(cells: &[bool], width: usize) -> Option<(usize, usize, usize, usize)> {
+    let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+    for (y, row) in cells.chunks(width).enumerate() {
+        if let (Some(first), Some(last)) =
+            (row.iter().position(|&v| v), row.iter().rposition(|&v| v))
+        {
+            x0 = x0.min(first);
+            x1 = x1.max(last);
+            y0 = y0.min(y);
+            y1 = y1.max(y);
+        }
+    }
+    (x0 <= x1).then_some((x0, y0, x1, y1))
+}
+
+/// The luma of a frame at the review's scale, eight-bit levels of the
+/// encoded luminance averaged over `f` by `f`, made only where a person
+/// is read (and a margin for the reblur) and only once: the rest stays
+/// at nought, since nothing reads it.
+struct Luma<'a> {
+    image: &'a WorkingImage,
+    f: usize,
+    width: usize,
+    height: usize,
+    values: Vec<f32>,
+    made: Vec<bool>,
+}
+
+impl<'a> Luma<'a> {
+    fn new(image: &'a WorkingImage, f: usize, width: usize, height: usize) -> Self {
+        Self {
+            image,
+            f,
+            width,
+            height,
+            values: vec![0.0; width * height],
+            made: vec![false; width * height],
+        }
+    }
+
+    /// Make the luma over `bounds`, its first and last column and row,
+    /// and the reblur's margin about them.
+    fn fill(&mut self, (x0, y0, x1, y1): (usize, usize, usize, usize)) {
+        let margin = sharpness::REBLUR_RADIUS * 2 + 2;
+        let (x0, y0) = (x0.saturating_sub(margin), y0.saturating_sub(margin));
+        let (x1, y1) = (
+            (x1 + margin).min(self.width - 1),
+            (y1 + margin).min(self.height - 1),
+        );
+        let (f, iw) = (self.f, self.image.width);
+        let n = (f * f) as f32;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let i = y * self.width + x;
+                if self.made[i] {
+                    continue;
+                }
+                let mut sum = 0.0f32;
+                for yy in y * f..(y + 1) * f {
+                    let row = &self.image.data[(yy * iw + x * f) * 3..(yy * iw + (x + 1) * f) * 3];
+                    for p in row.as_chunks::<3>().0 {
+                        sum += 0.2627 * p[0] + 0.6780 * p[1] + 0.0593 * p[2];
+                    }
+                }
+                self.values[i] = encoded(sum / n);
+                self.made[i] = true;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_soft_body_with_a_sharp_background_is_flagged_in_its_own_burst() {
-        let edge = 512;
-        let mut sharp = WorkingImage::new(edge, edge);
-        let mut soft = WorkingImage::new(edge, edge);
-        let mut mask = vec![0; edge * edge];
-        for (i, (sharp, soft)) in sharp.pixels_mut().zip(soft.pixels_mut()).enumerate() {
-            let (x, y) = (i % edge, i / edge);
-            let body = (110..390).contains(&x) && (90..450).contains(&y);
-            let level = if (x / 10 + y / 10).is_multiple_of(2) {
-                0.12
-            } else {
-                0.55
-            };
-            sharp.fill(level);
-            soft.fill(if body { 0.29 } else { level });
-            mask[i] = if body { 255 } else { 0 };
-        }
-        let raster = Raster::from_data(1.0, edge, mask);
-        let sharp = measure(&sharp, &raster, false, 40).unwrap();
-        let soft = measure(&soft, &raster, false, 41).unwrap();
+    fn seen(share: f32, focus: Option<f32>) -> Seen {
+        Seen { share, focus }
+    }
 
+    fn reading(people: &[Seen]) -> Reading {
+        Reading {
+            people: people.to_vec(),
+        }
+    }
+
+    /// The rule on the cases it was fitted on (§775): at 50 the largest
+    /// person must read 54, and the people reading 69 or more must cover
+    /// 15 hundredths or more of what the soft ones cover to stand for it.
+    #[test]
+    fn the_largest_person_decides_unless_another_is_clearly_sharp() {
+        let at = DEFAULT_STRICTNESS;
+        // No one, or no one large enough: a street from above.
+        assert!(reading(&[]).unfocused(at));
+        assert!(reading(&[seen(0.007, Some(80.0)), seen(0.005, Some(80.0))]).unfocused(at));
+        // The largest sharp.
+        assert!(!reading(&[seen(0.2, Some(60.0))]).unfocused(at));
+        // The largest soft, alone, or with others only a little sharper.
+        assert!(reading(&[seen(0.2, Some(40.0))]).unfocused(at));
+        assert!(reading(&[seen(0.2, Some(40.0)), seen(0.05, Some(62.0))]).unfocused(at));
+        // The largest so soft nothing in it reads.
+        assert!(reading(&[seen(0.3, None)]).unfocused(at));
+        // A runner behind clearly sharp stands for the frame, but not
+        // one too small to, and not one small sharp face in a blurred
+        // crowd (A01_8452 of the samples).
+        assert!(!reading(&[seen(0.07, Some(30.0)), seen(0.03, Some(71.0))]).unfocused(at));
+        assert!(reading(&[seen(0.07, Some(30.0)), seen(0.004, Some(75.0))]).unfocused(at));
+        assert!(
+            reading(&[
+                seen(0.18, Some(26.0)),
+                seen(0.12, Some(32.0)),
+                seen(0.095, Some(36.0)),
+                seen(0.054, Some(38.0)),
+                seen(0.025, Some(71.0)),
+            ])
+            .unfocused(at)
+        );
+        // Two small runners behind, together enough (A01_8761).
+        assert!(
+            !reading(&[
+                seen(0.061, Some(33.0)),
+                seen(0.019, Some(57.0)),
+                seen(0.009, Some(74.0)),
+                seen(0.007, Some(69.0)),
+            ])
+            .unfocused(at)
+        );
+    }
+
+    /// Strictness moves the line: at nought only a deep blur goes, at a
+    /// hundred a frame must be crisp to stay.
+    #[test]
+    fn the_strictness_moves_the_line() {
+        let soft = reading(&[seen(0.2, Some(45.0))]);
+        assert!(!soft.unfocused(0));
+        assert!(soft.unfocused(50));
+        let crisp = reading(&[seen(0.2, Some(70.0))]);
+        assert!(!crisp.unfocused(50));
+        assert!(crisp.unfocused(100));
+        let edge = reading(&[seen(0.2, Some(74.5))]);
+        assert_eq!(
+            edge.unfocused(255),
+            edge.unfocused(100),
+            "held to a hundred"
+        );
+        assert!(!edge.unfocused(255));
+    }
+
+    /// A frame with stars, here or the camera's, is never reviewed;
+    /// a job reviewing no focus reviews nothing.
+    #[test]
+    fn stars_keep_a_frame_with_the_rest() {
         let rated = PathBuf::from("/photos/A01_0004.jpg");
-        let selection =
-            Selection::new("/job".into(), vec![rated.clone()], Vec::new(), false, true).unwrap();
-        assert!(!selection.review(Path::new("/photos/A01_0001.jpg"), sharp));
-        assert!(!selection.review(Path::new("/photos/B01_0002.jpg"), soft));
-        assert!(selection.review(Path::new("/photos/A01_0003.jpg"), soft));
-        assert!(!selection.review(&rated, soft));
-        assert!(!selection.review(
-            Path::new("/photos/A01_0005.jpg"),
-            Reading { taken: 60, ..soft },
-        ));
+        let soft = reading(&[seen(0.2, Some(20.0))]);
+        let selection = Selection::new(
+            "/job".into(),
+            vec![rated.clone()],
+            vec![PathBuf::from("/photos/A01_0001.jpg")],
+            false,
+            Some(DEFAULT_STRICTNESS),
+        )
+        .unwrap();
+        assert!(selection.reviews_focus());
+        assert!(selection.review(Path::new("/photos/A01_0001.jpg"), &soft));
+        assert!(!selection.review(&rated, &soft));
+        let highlights = Selection::new("/job".into(), Vec::new(), Vec::new(), true, None).unwrap();
+        assert!(!highlights.reviews_focus());
+        assert!(!highlights.review(Path::new("/photos/A01_0001.jpg"), &soft));
+        assert!(highlights.read_focus(&WorkingImage::new(64, 64)).is_none());
+    }
+
+    /// Each person is measured on the develop, apart: a sharp one on the
+    /// left reads well over a blurred one on the right, the light about
+    /// them nothing.
+    #[test]
+    fn each_person_is_measured_apart_on_the_develop() {
+        let (w, h) = (1024, 768);
+        let block = |x: usize, y: usize| {
+            let hash = ((x / 6) as u32).wrapping_mul(73_856_093)
+                ^ ((y / 6) as u32).wrapping_mul(19_349_663);
+            0.02 + (hash.wrapping_mul(2_654_435_761) >> 24) as f32 / 255.0 * 0.6
+        };
+        let sharp: Vec<f32> = (0..w * h).map(|i| block(i % w, i / w)).collect();
+        let soft = sharpness::box_blur(&sharpness::box_blur(&sharp, w, h, 3), w, h, 3);
+        let mut image = WorkingImage::new(w, h);
+        for (i, p) in image.pixels_mut().enumerate() {
+            p.fill(if i % w < w / 2 { sharp[i] } else { soft[i] });
+        }
+        // A grid of 64 by 48 cells: one person on the left half, a
+        // smaller one on the right.
+        let (gw, gh) = (64, 48);
+        let cells = |x0: usize, x1: usize| -> Vec<bool> {
+            (0..gw * gh)
+                .map(|i| (x0..x1).contains(&(i % gw)) && (8..40).contains(&(i / gw)))
+                .collect()
+        };
+        let people = People {
+            width: gw,
+            height: gh,
+            persons: vec![
+                greycard_ai::people::Person {
+                    cells: cells(6, 26),
+                    share: (20 * 32) as f32 / (gw * gh) as f32,
+                },
+                greycard_ai::people::Person {
+                    cells: cells(40, 56),
+                    share: (16 * 32) as f32 / (gw * gh) as f32,
+                },
+            ],
+        };
+        // The sharp largest decides alone: the other is not measured.
+        assert_eq!(Reading::of(&image, &people, 53.0).people.len(), 1);
+        let read = Reading::of(&image, &people, f32::INFINITY);
+        assert_eq!(read.people.len(), 2);
+        assert_eq!(read.people[0].share, people.persons[0].share);
+        let (left, right) = (read.people[0].focus.unwrap(), read.people[1].focus.unwrap());
+        assert!(left > 70.0, "left {left}");
+        assert!(right < left - 25.0, "left {left} right {right}");
+        assert!(!read.unfocused(DEFAULT_STRICTNESS));
+        let swapped = Reading {
+            people: vec![read.people[1], read.people[0]],
+        };
+        // The sharp one is behind now, and clearly sharper: it stands.
+        assert!(!swapped.unfocused(DEFAULT_STRICTNESS));
     }
 
     #[test]
@@ -360,12 +664,18 @@ mod tests {
         let source = root.join("source.jpg");
         let written = root.join("output.jpg");
         fs::write(&written, b"encoded bytes").unwrap();
-        let ungrouped =
-            Selection::new(root.clone(), vec![source.clone()], Vec::new(), false, true).unwrap();
+        let ungrouped = Selection::new(
+            root.clone(),
+            vec![source.clone()],
+            Vec::new(),
+            false,
+            Some(DEFAULT_STRICTNESS),
+        )
+        .unwrap();
         ungrouped.copy_highlight(&source, &written);
         assert!(!root.join(HIGHLIGHTS).exists());
         let selection =
-            Selection::new(root.clone(), vec![source.clone()], Vec::new(), true, false).unwrap();
+            Selection::new(root.clone(), vec![source.clone()], Vec::new(), true, None).unwrap();
         selection.copy_highlight(Path::new("unrated.jpg"), &written);
         assert!(!root.join(HIGHLIGHTS).exists());
         selection.copy_highlight(&source, &written);
@@ -418,7 +728,7 @@ mod tests {
             Vec::new(),
             vec![unrated_here.clone()],
             true,
-            false,
+            None,
         )
         .unwrap();
         selection.copy_highlight(&plain, &written);

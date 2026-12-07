@@ -81,6 +81,13 @@ pub(crate) struct ExportArgs {
     /// the same pixels on every machine
     #[arg(long)]
     cpu: bool,
+    /// Write each unfocused frame of a set into `desfocadas` in the
+    /// folder, rather than with the rest, at this strictness: 0 sends
+    /// only a deep blur there, 100 keeps only a crisp frame, 50 is the
+    /// rule as fitted. A frame with no person large enough goes too; a
+    /// frame with stars never does. Runs the people model on each frame
+    #[arg(long, value_name = "0-100", value_parser = clap::value_parser!(u8).range(0..=100))]
+    separate_unfocused: Option<u8>,
 }
 
 impl ExportArgs {
@@ -122,13 +129,22 @@ impl ExportArgs {
 pub(crate) fn export(args: ExportArgs) -> Result<u8> {
     let presets = preset::Store::user();
     let cpu = args.cpu;
+    let review = args.separate_unfocused;
     let plan = plan(
         &args.request()?,
         &Shared::load(),
         presets.as_ref(),
         greycard_library::Library::user_path(),
     )?;
-    let finished = run(plan, lent(cpu));
+    let finished = match review {
+        Some(strictness) => {
+            let (finished, reviewed) =
+                greycard_engine::headless::run_reviewing_focus(plan, lent(cpu), strictness);
+            eprintln!("{reviewed} into desfocadas");
+            finished
+        }
+        None => run(plan, lent(cpu)),
+    };
     // The line a script wants, whichever way it went.
     eprintln!("{}", finished.line);
     Ok(finished.code())

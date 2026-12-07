@@ -1,6 +1,6 @@
 //! Resize and refine a learned mask with the photo's luma as its guide.
 
-use super::{Context, Error, Result, scoped, wait_on, wgpu};
+use super::{Context, Error, Result, scoped, wait_for, wgpu};
 use std::sync::{Arc, atomic::AtomicBool};
 
 /// A filter on the export's device. Reuse the working buffers across
@@ -201,8 +201,9 @@ impl MaskRefiner {
             output: output_pixels.div_ceil(4).saturating_mul(4),
         };
         let limits = self.device.limits();
-        let max_bytes =
-            u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+        let max_bytes = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
         let max_groups = u64::from(limits.max_compute_workgroups_per_dimension);
         let pack_groups = sizes.output.div_ceil(4 * 256);
         // The widest scratch buffer holds four floats per texel.
@@ -274,13 +275,13 @@ impl MaskRefiner {
                 pass.dispatch_workgroups(pack_groups as u32, 1, 1);
             }
             encoder.copy_buffer_to_buffer(&work.output, 0, &work.readback, 0, sizes.output);
-            self.queue.submit(Some(encoder.finish()));
+            let submitted = self.queue.submit(Some(encoder.finish()));
             let slice = work.readback.slice(..sizes.output);
             let (tx, rx) = std::sync::mpsc::channel();
             slice.map_async(wgpu::MapMode::Read, move |result| {
                 let _ = tx.send(result);
             });
-            wait_on(&self.device, &self.lost)?;
+            wait_for(&self.device, &self.lost, Some(submitted))?;
             rx.recv()
                 .map_err(|e| Error::ReadBack(e.to_string()))?
                 .map_err(|e| Error::ReadBack(e.to_string()))?;

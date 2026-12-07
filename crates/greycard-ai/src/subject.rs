@@ -158,6 +158,7 @@ impl Subject {
     /// Run the same mask from an input already prepared by `input_planes`.
     pub fn mask_from_planes(&mut self, planes: Vec<f32>) -> Result<Mask> {
         let input = Tensor::from_array(([1usize, 3, SIZE, SIZE], planes))?;
+        let _turn = runtime::webgpu_turn(self.loaded.provider);
         let outputs = self
             .loaded
             .session

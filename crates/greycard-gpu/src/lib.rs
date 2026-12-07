@@ -121,6 +121,18 @@ fn is_loss(error: &(dyn std::error::Error + 'static)) -> bool {
 /// the panic is caught here and comes back as [`Error::Lost`], and
 /// `lost` is set.
 fn wait_on(device: &wgpu::Device, lost: &AtomicBool) -> Result<()> {
+    wait_for(device, lost, None)
+}
+
+/// [`wait_on`] for `submission` alone, and what the queue ran before
+/// it: not for what other threads submitted since, so a frame's read
+/// back is not held behind the frames in flight beside it. Everything
+/// so far without one.
+fn wait_for(
+    device: &wgpu::Device,
+    lost: &AtomicBool,
+    submission: Option<wgpu::SubmissionIndex>,
+) -> Result<()> {
     if lost.load(Ordering::Acquire) {
         return Err(Error::Lost("lost before this wait".into()));
     }
@@ -133,7 +145,10 @@ fn wait_on(device: &wgpu::Device, lost: &AtomicBool) -> Result<()> {
     WAITING.with(|w| w.set(true));
     let waiting = Waiting;
     let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        device.poll(wgpu::PollType::wait_indefinitely())
+        device.poll(wgpu::PollType::Wait {
+            submission_index: submission,
+            timeout: None,
+        })
     }));
     drop(waiting);
     match polled {

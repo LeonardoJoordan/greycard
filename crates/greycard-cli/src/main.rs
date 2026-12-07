@@ -23,6 +23,82 @@ mod rawtherapee;
 mod register;
 mod stack;
 
+/// jemalloc in place of the system's allocator, holding on to what it
+/// frees. A batch export allocates and frees pictures of tens of
+/// megabytes a frame on every frame thread at once: the system's
+/// allocator maps each afresh, every page of it faulted in and zeroed
+/// by the kernel, and unmaps it after, which stalls the threads beside
+/// it. Kept, the next frame's pictures reuse those pages (§773). The
+/// process is the export's worker or one command, so what it holds is
+/// let go of when it ends.
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static ALLOCATOR: Kept = Kept;
+
+/// jemalloc, zeroing a large allocation asked for zeroed in place. Its
+/// own zeroing of pages it kept hands them back to the kernel to have
+/// them faulted in again as zeros (`pages_purge_forced`), the very cost
+/// kept pages are for; written over here instead, they stay the
+/// process's (§773).
+#[cfg(not(target_env = "msvc"))]
+struct Kept;
+
+/// An allocation at least this large asked for zeroed is zeroed by
+/// [`Kept`] in place; a smaller one by jemalloc, from its small caches.
+#[cfg(not(target_env = "msvc"))]
+const ZEROED_IN_PLACE: usize = 1 << 20;
+
+#[cfg(not(target_env = "msvc"))]
+// SAFETY: every call is jemalloc's under the same layout, but a large
+// zeroed one, which is jemalloc's allocation of that layout with its
+// bytes then written to zero: the zeroed memory `alloc_zeroed` promises.
+unsafe impl std::alloc::GlobalAlloc for Kept {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        // SAFETY: the caller's layout, passed on.
+        unsafe { tikv_jemallocator::Jemalloc.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        if layout.size() < ZEROED_IN_PLACE {
+            // SAFETY: the caller's layout, passed on.
+            return unsafe { tikv_jemallocator::Jemalloc.alloc_zeroed(layout) };
+        }
+        // SAFETY: the caller's layout, passed on; a non-null result is
+        // `layout.size()` writable bytes, all written here.
+        unsafe {
+            let p = tikv_jemallocator::Jemalloc.alloc(layout);
+            if !p.is_null() {
+                std::ptr::write_bytes(p, 0, layout.size());
+            }
+            p
+        }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        // SAFETY: the caller's pointer and layout, passed on.
+        unsafe { tikv_jemallocator::Jemalloc.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: the caller's pointer, layout and size, passed on.
+        unsafe { tikv_jemallocator::Jemalloc.realloc(ptr, layout, new_size) }
+    }
+}
+
+/// jemalloc's options, read when it starts: freed pages are kept, never
+/// purged back to the system, and that holds for the pictures too, which
+/// would otherwise go to the arena jemalloc keeps for allocations past
+/// 8 MiB (`oversize_threshold`) and gives back at once. Four arenas,
+/// not one a thread's worth: a batch export's frame threads are new
+/// each frame, and spread over many arenas a new one seldom finds the
+/// pages the last frame let go of. A `const char *` to a C string,
+/// under the name the crate's prefixed build reads it by.
+#[cfg(not(target_env = "msvc"))]
+#[allow(non_upper_case_globals)]
+#[unsafe(export_name = "_rjem_malloc_conf")]
+pub static malloc_conf: &u8 =
+    &b"dirty_decay_ms:-1,muzzy_decay_ms:-1,oversize_threshold:0,narenas:4\0"[0];
+
 #[derive(Parser)]
 #[command(
     name = "greycard",

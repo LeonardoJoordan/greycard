@@ -78,7 +78,27 @@ pub(crate) fn event(kind: &'static str, data: impl FnOnce() -> Value) {
     }
 }
 
-pub(crate) struct Span(Option<(Arc<Emitter>, u64)>);
+pub(crate) struct Span(Option<(Arc<Emitter>, u64, Option<u64>)>);
+
+/// Set, each span's end says the minor page faults its thread took
+/// while it ran: what a stage's fresh memory costs the kernel.
+const FAULTS_VAR: &str = "GREYCARD_EXPORT_FAULTS";
+
+/// This thread's minor page faults so far, where [`FAULTS_VAR`] asks.
+fn thread_faults() -> Option<u64> {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ASKED.get_or_init(|| std::env::var_os(FAULTS_VAR).is_some_and(|v| !v.is_empty())) {
+        return None;
+    }
+    let stat = fs::read_to_string("/proc/thread-self/stat").ok()?;
+    // Past the command's parenthesis, minflt is the eighth field.
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(7)?
+        .parse()
+        .ok()
+}
 
 pub(crate) fn span(stage: &'static str, photo: Option<&Path>) -> Span {
     Span(current().map(|log| {
@@ -104,18 +124,22 @@ pub(crate) fn span(stage: &'static str, photo: Option<&Path>) -> Span {
                 "thread": thread::current().name(),
             }),
         );
-        (log, id)
+        (log, id, thread_faults())
     }))
 }
 
 impl Drop for Span {
     fn drop(&mut self) {
-        if let Some((log, id)) = self.0.take() {
+        if let Some((log, id, faults)) = self.0.take() {
             #[cfg(target_os = "linux")]
             if let Ok(mut active) = log.active.lock() {
                 active.remove(&id);
             }
-            log.send("end", json!({ "id": id, "panicking": thread::panicking() }));
+            let mut end = json!({ "id": id, "panicking": thread::panicking() });
+            if let (Some(before), Some(now)) = (faults, thread_faults()) {
+                end["faults"] = json!(now.saturating_sub(before));
+            }
+            log.send("end", end);
         }
     }
 }

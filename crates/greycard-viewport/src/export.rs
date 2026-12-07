@@ -12,9 +12,17 @@
 //! at its own size (no resize, so no sharpen after one, and the masks
 //! read the picture they would), whole (the caller has cut nothing:
 //! the picture is the develop's size), within the device's textures,
-//! in eight bits of color under the sRGB curve (sRGB, Display P3,
-//! Rec.2020), and not a model's input. Anything else is
-//! [`Refused`], and the caller finishes it on the CPU.
+//! and in eight bits of color under the sRGB curve (sRGB, Display P3,
+//! Rec.2020). Anything else is [`Refused`], and the caller finishes it
+//! on the CPU.
+//!
+//! A model's input is drawn too: the shader takes the curves' round
+//! trip through their encoding at every pixel, straight curves or not,
+//! which is what the CPU keeps for one (`Settings::model_input`). And
+//! so is a whole frame the caller made smaller, the models' preview,
+//! where the draw places nothing on the frame (no local, vignette,
+//! grain, output sharpen, guide or detail planes): the hue's mean box
+//! is scaled to the scene's pixels as the CPU's (`Renderer::set_reach`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -52,9 +60,6 @@ pub struct Frame<'a> {
 /// Why a frame is left to the CPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refused {
-    /// The render a learned mask is made from, which keeps the curves'
-    /// round trip the CPU's finish has for it.
-    ModelInput,
     /// Sixteen bits (TIFF) or one channel.
     NotEightBitColor,
     /// A space under a curve of its own (Adobe RGB), which the CPU
@@ -63,7 +68,8 @@ pub enum Refused {
     /// Resized for the file: the resize and the sharpen after it are
     /// the CPU's.
     Resized,
-    /// The picture is not the develop's whole frame.
+    /// The picture is not the develop's whole frame, or is it made
+    /// smaller under a draw that places something on the frame.
     Framed,
     /// Past the device's largest texture, where the viewport would
     /// draw it reduced.
@@ -72,11 +78,14 @@ pub enum Refused {
 
 /// Whether the GPU finishes `frame` as the CPU would, or why not.
 pub fn covers(frame: &Frame<'_>, most_side: u32) -> Result<(), Refused> {
+    let size = (frame.image.width as u32, frame.image.height as u32);
+    covers_at(frame, size, most_side)
+}
+
+/// [`covers`] of `frame` drawn at `size`: its picture's own, or the
+/// size the finish makes it smaller to on the device.
+fn covers_at(frame: &Frame<'_>, size: (u32, u32), most_side: u32) -> Result<(), Refused> {
     let settings = frame.settings.for_edit(frame.edit);
-    let image = frame.image;
-    if settings.model_input {
-        return Err(Refused::ModelInput);
-    }
     if settings.space.is_grey()
         || !matches!(settings.format, Format::Jpeg | Format::Png | Format::WebP)
     {
@@ -88,23 +97,48 @@ pub fn covers(frame: &Frame<'_>, most_side: u32) -> Result<(), Refused> {
     ) {
         return Err(Refused::NotSrgbCurve);
     }
-    if export::fit_size(image.width, image.height, settings.long_edge).is_some() {
+    let (w, h) = size;
+    if export::fit_size(w as usize, h as usize, settings.long_edge).is_some() {
         return Err(Refused::Resized);
     }
-    if (image.width as u32, image.height as u32) != frame.source {
+    if size != frame.source && !(smaller_whole(frame.source, size) && !placed(frame)) {
         return Err(Refused::Framed);
     }
-    if image.width.max(image.height) as u32 > most_side || image.width == 0 || image.height == 0 {
+    if w.max(h) > most_side || w == 0 || h == 0 {
         return Err(Refused::TooLarge);
     }
     Ok(())
+}
+
+/// Whether a picture of `size` is the whole frame of `source` made
+/// smaller: the source fitted to the picture's long side.
+fn smaller_whole(source: (u32, u32), (w, h): (u32, u32)) -> bool {
+    let (sw, sh) = source;
+    w > 0 && w < sw && export::fit_size(sw as usize, sh as usize, Some(w.max(h))) == Some((w, h))
+}
+
+/// Whether the draw places something on the frame, which a picture
+/// smaller than the frame would put elsewhere than the CPU: a local's
+/// mask, the vignette, the grain, the output sharpen, the guide plane
+/// or the detail planes.
+fn placed(frame: &Frame<'_>) -> bool {
+    let edit = frame.edit;
+    edit.adjustments.iter().any(|a| a.enabled)
+        || !edit.vignette.is_off()
+        || greycard_render::finish::grain_drawn(&edit.grain, &[]).is_some()
+        || !edit.output_sharpen.is_off()
+        || export::guide_read(edit, frame.guide).is_some()
+        || frame.planes.is_some()
 }
 
 /// The viewport's renderer on a device of the export's, kept between
 /// frames so its pipelines are built once.
 pub struct Finisher {
     device: gpu::Device,
+    queue: gpu::Queue,
     renderer: Renderer,
+    /// The model preview's resize, built on its first preview.
+    resizer: Option<greycard_gpu::PreviewResizer>,
 }
 
 impl Finisher {
@@ -116,7 +150,9 @@ impl Finisher {
         })?;
         Ok(Self {
             device: device.clone(),
+            queue: queue.clone(),
             renderer,
+            resizer: None,
         })
     }
 
@@ -139,12 +175,68 @@ impl Finisher {
     /// `greycard_render::export::render` makes of its frame. An error
     /// where the device failed.
     pub fn draw(&mut self, prepared: &Prepared<'_>) -> Result<Rendered> {
+        let Some(halves) = &prepared.halves else {
+            bail!("a frame prepared to be resized drawn as it is");
+        };
+        self.renderer.upload(halves);
+        self.draw_source(prepared)
+    }
+
+    /// `image`, the develop at its full size, made smaller on the
+    /// device to the size `prepared` is of with `taps_of`'s weights (the
+    /// CPU resize's: `greycard_render::lanczos::taps`), and drawn from
+    /// there: the CPU's resize and then [`Self::draw`] of its result,
+    /// with nothing in between read back. An error where the device
+    /// failed; [`greycard_gpu::Error::Unsupported`] in its chain where
+    /// the resize does not take the picture, and the caller resizes it
+    /// on the CPU. With `keep_whole`, `image` stays on the device too,
+    /// whole, from the same upload: what [`Self::draw_resident`] draws
+    /// its finish from.
+    pub fn draw_resized(
+        &mut self,
+        image: &WorkingImage,
+        prepared: &Prepared<'_>,
+        taps_of: impl Fn(usize, usize) -> Vec<(usize, Vec<f32>)>,
+        keep_whole: bool,
+    ) -> Result<(Rendered, Option<Resident>)> {
+        if prepared.halves.is_some() {
+            bail!("a frame prepared at its own size drawn resized");
+        }
+        if self.resizer.is_none() {
+            self.resizer = Some(greycard_gpu::PreviewResizer::on_device(
+                &self.device,
+                &self.queue,
+            )?);
+        }
+        let resizer = self.resizer.as_mut().expect("the preview's resize");
+        let (texture, whole) =
+            resizer.resize_to_texture(image, prepared.size, taps_of, keep_whole)?;
+        self.renderer.use_source(texture);
+        Ok((self.draw_source(prepared)?, whole.map(Resident)))
+    }
+
+    /// `prepared` ([`prepare_resident`]) drawn from `resident`, its
+    /// picture on the device already: [`Self::draw`] with no upload.
+    pub fn draw_resident(
+        &mut self,
+        resident: &Resident,
+        prepared: &Prepared<'_>,
+    ) -> Result<Rendered> {
+        if prepared.halves.is_some() || resident.size() != prepared.size {
+            bail!("a frame not prepared for its picture on the device");
+        }
+        self.renderer.use_source(resident.0.clone());
+        self.draw_source(prepared)
+    }
+
+    /// The source on the renderer drawn under `prepared` and read back.
+    fn draw_source(&mut self, prepared: &Prepared<'_>) -> Result<Rendered> {
         let (w, h) = prepared.size;
         let renderer = &mut self.renderer;
         let shown = scoped(&self.device, "the export's finish", || {
-            renderer.upload(&prepared.halves);
             renderer.set_look(prepared.look.as_ref());
             renderer.set_output(prepared.output);
+            renderer.set_reach(prepared.reach);
             renderer.set_guide(prepared.guide);
             renderer.set_detail(prepared.planes);
             let target = renderer.render(w, h, &prepared.view).0;
@@ -168,6 +260,21 @@ impl Finisher {
     }
 }
 
+/// A develop at its full size on the device already, as
+/// [`Renderer::upload`] puts one there (RGBA half floats, as
+/// `Halves::from_image` makes them): made beside the models' preview
+/// from the same upload ([`Finisher::draw_resized`]), for the frame's
+/// finish to draw from with no upload of its own. Of the finishers'
+/// device.
+#[derive(Clone)]
+pub struct Resident(gpu::Texture);
+
+impl Resident {
+    pub fn size(&self) -> (u32, u32) {
+        (self.0.width(), self.0.height())
+    }
+}
+
 /// No guide plane: the shader falls back to the pixel's own luminance.
 static NO_GUIDE: Guide = Guide::NONE;
 
@@ -177,9 +284,14 @@ static NO_GUIDE: Guide = Guide::NONE;
 /// do this part side by side and hold the device only to draw.
 pub struct Prepared<'a> {
     size: (u32, u32),
-    halves: Halves,
+    /// The picture in half floats; none where the device resizes it
+    /// ([`prepare_resized`]).
+    halves: Option<Halves>,
     look: Option<greycard_core::lut::Look>,
     output: [[f32; 3]; 3],
+    /// A texel in full-size develop pixels: one but for a picture made
+    /// smaller.
+    reach: f32,
     guide: &'a Guide,
     planes: Option<&'a Arc<DetailPlanes>>,
     view: View,
@@ -188,7 +300,50 @@ pub struct Prepared<'a> {
 /// `frame` made ready for [`Finisher::draw`], or why the GPU leaves it
 /// to the CPU ([`covers`]) on a device whose textures reach `most_side`.
 pub fn prepare<'a>(frame: &Frame<'a>, most_side: u32) -> Result<Prepared<'a>, Refused> {
-    covers(frame, most_side)?;
+    let size = (frame.image.width as u32, frame.image.height as u32);
+    prepare_at(frame, size, most_side, true)
+}
+
+/// [`prepare`] of `frame` for [`Finisher::draw_resident`], its picture
+/// on the device already: none of it in half floats here. The caller
+/// holds `resident` to be `frame`'s picture.
+pub fn prepare_resident<'a>(
+    frame: &Frame<'a>,
+    resident: &Resident,
+    most_side: u32,
+) -> Result<Prepared<'a>, Refused> {
+    let size = (frame.image.width as u32, frame.image.height as u32);
+    if resident.size() != size {
+        return Err(Refused::Framed);
+    }
+    prepare_at(frame, size, most_side, false)
+}
+
+/// `frame`, whose picture is the develop's whole frame, made ready for
+/// [`Finisher::draw_resized`] to make it `size` on the device: as
+/// [`prepare`] makes ready the frame of the picture resized to `size`
+/// on the CPU, but for its half floats.
+pub fn prepare_resized<'a>(
+    frame: &Frame<'a>,
+    size: (u32, u32),
+    most_side: u32,
+) -> Result<Prepared<'a>, Refused> {
+    let whole = (frame.image.width as u32, frame.image.height as u32);
+    if whole != frame.source {
+        return Err(Refused::Framed);
+    }
+    prepare_at(frame, size, most_side, false)
+}
+
+/// `frame` made ready to draw at `size`, with its picture in half
+/// floats where `halves` says.
+fn prepare_at<'a>(
+    frame: &Frame<'a>,
+    size: (u32, u32),
+    most_side: u32,
+    halves: bool,
+) -> Result<Prepared<'a>, Refused> {
+    covers_at(frame, size, most_side)?;
     let Frame {
         image,
         edit,
@@ -204,7 +359,7 @@ pub fn prepare<'a>(frame: &Frame<'a>, most_side: u32) -> Result<Prepared<'a>, Re
     let global = export::global_of(edit, loader, kind);
     let locals = export::locals_of(edit, source, learned, guide, white, &global, kind);
     let look = export::look_of(edit, loader, &global);
-    let (w, h) = (image.width as u32, image.height as u32);
+    let (w, h) = size;
     let view = View {
         center: (w as f32 / 2.0, h as f32 / 2.0),
         plane: (w as f32, h as f32),
@@ -216,9 +371,12 @@ pub fn prepare<'a>(frame: &Frame<'a>, most_side: u32) -> Result<Prepared<'a>, Re
     };
     Ok(Prepared {
         size: (w, h),
-        halves: Halves::from_image(image, None),
+        halves: halves.then(|| Halves::from_image(image, None)),
         look,
         output: settings.space.matrix(),
+        // As the CPU's `render_framed` has it: the picture's width over
+        // the frame's at full size.
+        reach: w as f32 / source.0 as f32,
         guide: export::guide_read(edit, guide).unwrap_or(&NO_GUIDE),
         planes,
         view,

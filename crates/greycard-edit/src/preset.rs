@@ -809,6 +809,15 @@ pub struct Preset {
     /// file without it means.
     #[serde(default, skip_serializing_if = "Masks::is_replace")]
     pub masks: Masks,
+    /// The shape of the picture its masks were drawn on, width over
+    /// height, where it carries any and the frame was measured
+    /// ([`Preset::with_aspect`]): laid on a frame of another shape, they
+    /// move to the same place on it at the same size
+    /// ([`Preset::reframed`], §774). Left out of the file without one,
+    /// which is what a preset from before it means: its masks land as
+    /// they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect: Option<f32>,
     /// The carried sections' and parts' settings; the rest at their
     /// defaults. Its masks are the ones carried.
     pub edit: Edit,
@@ -822,6 +831,7 @@ impl Default for Preset {
             sections: Vec::new(),
             parts: Vec::new(),
             masks: Masks::Replace,
+            aspect: None,
             edit: Edit::default(),
         }
     }
@@ -878,6 +888,7 @@ impl Preset {
             sections,
             parts,
             masks,
+            aspect: None,
             edit: kept,
         }
     }
@@ -923,6 +934,38 @@ impl Preset {
     /// replace them.
     fn joins_masks(&self) -> bool {
         self.masks == Masks::Join && self.sections.contains(&Section::Adjustments)
+    }
+
+    /// This preset with the shape of the picture its masks were drawn
+    /// on, width over height: kept only where it has masks with
+    /// something drawn and `aspect` is a shape.
+    pub fn with_aspect(mut self, aspect: Option<f32>) -> Self {
+        let drawn = self
+            .edit
+            .adjustments
+            .iter()
+            .any(|a| !a.mask.components.is_empty());
+        self.aspect = aspect.filter(|a| drawn && a.is_finite() && *a > 0.0);
+        self
+    }
+
+    /// This preset for a frame whose picture is `aspect` wide over its
+    /// height: its masks moved from the picture they were drawn on to
+    /// that one ([`crate::mask::Reframed`]), where the two shapes
+    /// differ and both are known. Itself where they do not.
+    pub fn reframed(&self, aspect: Option<f32>) -> std::borrow::Cow<'_, Preset> {
+        use std::borrow::Cow;
+        let Some(r) = self
+            .aspect
+            .zip(aspect)
+            .and_then(|(from, to)| crate::mask::Reframed::new(from, to))
+        else {
+            return Cow::Borrowed(self);
+        };
+        let mut out = self.clone();
+        out.edit.reframe(r);
+        out.aspect = aspect;
+        Cow::Owned(out)
     }
 
     /// Lay the carried sections and parts over `onto`. Masks that
@@ -3142,5 +3185,102 @@ mod tests {
         assert_eq!(group_folder("a/b\\c").as_deref(), Some("a-b-c"));
         assert_eq!(group_folder(" .. "), None);
         assert_eq!(group_folder(""), None);
+    }
+}
+
+/// A preset's masks laid on a frame of another shape than the one they
+/// were drawn on (§774).
+#[cfg(test)]
+mod aspect_tests {
+    use super::*;
+    use crate::mask::{Component, Mask, Shape};
+
+    /// A preset of the Adjustments with the one radial, drawn on a
+    /// frame `aspect` wide over its height.
+    fn halo(aspect: Option<f32>) -> Preset {
+        let mut edit = Edit::default();
+        edit.adjustments.push(crate::Adjustment {
+            id: 1,
+            mask: Mask {
+                components: vec![Component {
+                    shape: Shape::Radial {
+                        center: [0.5, 0.855],
+                        radius: [0.66, 0.88],
+                        angle: -67.9454,
+                        feather: 0.34,
+                    },
+                    ..Component::default()
+                }],
+                ..Mask::default()
+            },
+            ..crate::Adjustment::default()
+        });
+        Preset::from_edit("Halo", &edit, &[Section::Adjustments]).with_aspect(aspect)
+    }
+
+    /// Whether a preset's file says the shape its masks were drawn on.
+    fn has_aspect(json: &str) -> bool {
+        let value: serde_json::Value = serde_json::from_str(json).unwrap();
+        value.get("aspect").is_some()
+    }
+
+    fn center(edit: &Edit) -> [f32; 2] {
+        match edit.adjustments[0].mask.components[0].shape {
+            Shape::Radial { center, .. } => center,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn the_shape_is_kept_only_with_something_drawn() {
+        assert_eq!(halo(Some(2.0 / 3.0)).aspect, Some(2.0 / 3.0));
+        let light =
+            Preset::from_edit("Bright", &Edit::default(), &[Section::Light]).with_aspect(Some(1.5));
+        assert_eq!(light.aspect, None);
+        assert!(!has_aspect(&light.to_json()));
+        assert_eq!(halo(Some(f32::NAN)).aspect, None);
+        assert_eq!(halo(Some(0.0)).aspect, None);
+    }
+
+    #[test]
+    fn a_preset_from_before_reads_and_writes_as_it_did() {
+        let before = halo(None);
+        let json = before.to_json();
+        assert!(!has_aspect(&json));
+        let read = Preset::from_json(&json).unwrap();
+        assert_eq!(read.aspect, None);
+        // Its masks land as they are, on any frame.
+        assert!(matches!(
+            read.reframed(Some(1.5)),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn the_shape_goes_through_the_file() {
+        let drawn = halo(Some(2.0 / 3.0));
+        let read = Preset::from_json(&drawn.to_json()).unwrap();
+        assert_eq!(read.aspect, Some(2.0 / 3.0));
+        assert_eq!(read, drawn);
+    }
+
+    #[test]
+    fn laid_on_a_landscape_frame_the_radial_is_where_it_was_drawn() {
+        let preset = halo(Some(2.0 / 3.0));
+        // The portrait frame it was drawn on, and one with no shape
+        // known: as they are.
+        for same in [Some(2.0 / 3.0), None] {
+            let laid = preset.reframed(same).applied(&Edit::default());
+            assert_eq!(center(&laid), [0.5, 0.855]);
+        }
+        // A landscape frame: 57% down it, where the portrait had it,
+        // not under its bottom edge.
+        let laid = preset.reframed(Some(1.5)).applied(&Edit::default());
+        let down = center(&laid)[1] * 1.5;
+        assert!((down - 0.855 / 1.5).abs() < 1e-5, "{down}");
+        assert!(down < 1.0);
+        // The preset itself is left as it was drawn.
+        assert_eq!(center(&preset.edit), [0.5, 0.855]);
+        assert_eq!(preset.reframed(Some(1.5)).aspect, Some(1.5));
     }
 }
